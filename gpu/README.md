@@ -224,16 +224,16 @@ one per line, which replaces the host's `-v` for that boot.
   threadgroup memory and barriers). Its blurs are switched to render passes for that; the
   backdrop's capture and the variable blur still run as kernels.
   `tests/guest/metalblur.m` times one of the kernels by itself.
-- **Garbage where a shader reads the attachment it draws into.** The Today View's widget
-  corners show coloured speckle and the App Library's folders noise behind them; software
-  rendering has neither. Both come from one path, found by turning parts of it off one at
-  a time and comparing the App Library against a known-clean picture of the same scene
-  (pixels that differ over the pods' area; the scene repeats exactly, so two clean boots
-  differ in 0 pixels):
+- **Garbage where a shader reads the attachment it draws into (worked around).**
+  The Today View's widget corners show coloured speckle and the App Library's folders
+  noise behind them; software rendering has neither. Both come from one path, found by
+  turning parts of it off one at a time and comparing the App Library against a
+  known-clean picture of the same scene (pixels that differ over the pods' area;
+  the scene repeats exactly, so two clean boots differ in 0 pixels):
 
   | What was changed | Pixels differing |
   | --- | --- |
-  | original input attachment path | 73662 |
+  | baseline (before the fix) | 73662 |
   | heap textures zeroed as they are made | 73790 |
   | `VK_EXT_rasterization_order_attachment_access` enabled (the device has it) | 73403 |
   | every unwritten input-attachment binding filled | 84351 |
