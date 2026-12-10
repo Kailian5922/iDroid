@@ -244,8 +244,14 @@ public final class SetupActivity extends Activity {
             }
             return;
         }
-        int what = gpu == Gpu.Probe.YES ? R.string.gpu_ok : gpu == Gpu.Probe.NO_HOST ? R.string.gpu_no_host : R.string.gpu_refused;
-        item(R.string.gpu_title, getString(what), gpu == Gpu.Probe.YES ? GREEN : AMBER);
+        String summary;
+        if (gpu == Gpu.Probe.YES) {
+            String active = GpuDriver.lastActive(this);
+            summary = active.isEmpty() ? getString(R.string.gpu_ok) : getString(R.string.gpu_ok_driver, active);
+        } else {
+            summary = getString(gpu == Gpu.Probe.NO_HOST ? R.string.gpu_no_host : R.string.gpu_refused);
+        }
+        item(R.string.gpu_title, summary, gpu == Gpu.Probe.YES ? GREEN : AMBER);
     }
 
     private void background() {

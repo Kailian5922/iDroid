@@ -51,8 +51,26 @@ if [ -f build/gpu/host/bin/gpu-host ] && [ -d build/gpu/bundle/reims-graphics.bu
   "$STRIP" -o "$O/lib/arm64-v8a/libreims_vgpu_compile.so" build/gpu/host/bin/reims-vgpu-compile
   mkdir -p "$O/assets/gpu"
   cp -R build/gpu/bundle/reims-graphics.bundle "$O/assets/gpu/"
-  (cd "$O" && zip -q -r base.apk lib/arm64-v8a/libgpuhost.so lib/arm64-v8a/libreims_vgpu.so \
-    lib/arm64-v8a/libreims_vgpu_compile.so assets/gpu)
+  GPU_LIBS="lib/arm64-v8a/libgpuhost.so lib/arm64-v8a/libreims_vgpu.so lib/arm64-v8a/libreims_vgpu_compile.so"
+  # libadrenotools + hooks for loading custom Vulkan drivers (e.g. Mesa Turnip on Snapdragon 8 Gen 2).
+  if [ -f build/gpu/adrenotools/lib/libadrenotools.so ]; then
+    for lib in libadrenotools.so libhook_impl.so libmain_hook.so libfile_redirect_hook.so libgsl_alloc_hook.so; do
+      "$STRIP" -o "$O/lib/arm64-v8a/$lib" "build/gpu/adrenotools/lib/$lib"
+      GPU_LIBS="$GPU_LIBS lib/arm64-v8a/$lib"
+    done
+  else
+    echo "build-apk.sh: no build/gpu/adrenotools: custom Adreno Vulkan drivers cannot be loaded"
+  fi
+  # Bundled Mesa Turnip driver (Vulkan 1.4, storageBuffer8BitAccess + shaderInt64 for Adreno 740).
+  if [ -f build/gpu/turnip/libvulkan_freedreno.so ]; then
+    cp build/gpu/turnip/libvulkan_freedreno.so "$O/lib/arm64-v8a/libvulkan_freedreno.so"
+    cp build/gpu/turnip/meta.json "$O/assets/gpu/turnip-meta.json"
+    GPU_LIBS="$GPU_LIBS lib/arm64-v8a/libvulkan_freedreno.so"
+  else
+    echo "build-apk.sh: no build/gpu/turnip: Snapdragon 8 Gen 2 will require importing a Turnip driver"
+  fi
+  # shellcheck disable=SC2086
+  (cd "$O" && zip -q -r base.apk $GPU_LIBS assets/gpu)
 else
   echo "build-apk.sh: no build/gpu: the app will draw on the CPU"
 fi
@@ -75,6 +93,21 @@ if command -v go >/dev/null; then
       if [ -n "$lic" ]; then cat "$lic"; else echo "(no license file: https://pkg.go.dev/$mod@$ver)"; fi
       echo
     done
+    if [ -f work/src/libadrenotools/LICENSE ]; then
+      echo "== libadrenotools (BSD-2-Clause)"
+      cat work/src/libadrenotools/LICENSE
+      echo
+    fi
+    if [ -f work/src/libadrenotools/lib/linkernsbypass/LICENSE ]; then
+      echo "== liblinkernsbypass (BSD-2-Clause)"
+      cat work/src/libadrenotools/lib/linkernsbypass/LICENSE
+      echo
+    fi
+    if [ -f build/gpu/turnip/meta.json ]; then
+      echo "== Mesa Turnip (Freedreno) Vulkan Driver (MIT)"
+      echo "Mesa 3D Graphics Library (https://mesa3d.org), distributed under the MIT license."
+      echo
+    fi
   } > "$O/assets/NOTICES.txt"
   (cd "$O" && zip -q base.apk assets/NOTICES.txt)
 else

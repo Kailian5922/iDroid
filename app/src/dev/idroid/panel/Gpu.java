@@ -52,7 +52,6 @@ final class Gpu {
         new File(dir, "tmp").mkdirs();
         try {
             installBundle(c, new File(home, "root/System/Library/Extensions/reims-graphics.bundle"));
-            log.delete();
             // The frames go to this app's window through the relay the package carries for a
             // host of another user (the development boot's): for this one it only connects.
             // For debugging, a file gpu-host.args beside the root, one argument a line: the
@@ -62,23 +61,32 @@ final class Gpu {
             List<String> flags = Kernel.lines(new File(home, "gpu-host.args"));
             if (flags.isEmpty()) cmd.add("-v"); else cmd.addAll(flags);
             Collections.addAll(cmd, "--display", libs + "/libidroidrelay.so", SOCKET);
-            ProcessBuilder b = new ProcessBuilder(cmd)
-                    .directory(dir)
-                    .redirectErrorStream(true)
-                    .redirectOutput(log);
-            // The library keeps its caches (compiled pipelines) under HOME.
-            b.environment().put("HOME", dir.getPath());
-            b.environment().put("TMPDIR", new File(dir, "tmp").getPath());
-            Process p = b.start();
-            // It listens once it has its device: a moment where there is one.
-            for (int i = 0; i < 150 && p.isAlive(); i++) {
-                if (says(log, "listening on")) {
-                    Log.i(TAG, "the GPU's host is up");
-                    return options(c);
+            List<GpuDriver.Selection> plan = GpuDriver.plan(c);
+            for (GpuDriver.Selection sel : plan) {
+                log.delete();
+                ProcessBuilder b = new ProcessBuilder(cmd)
+                        .directory(dir)
+                        .redirectErrorStream(true)
+                        .redirectOutput(log);
+                // The library keeps its caches (compiled pipelines) under HOME.
+                b.environment().put("HOME", dir.getPath());
+                b.environment().put("TMPDIR", new File(dir, "tmp").getPath());
+                GpuDriver.applyEnv(c, dir, b.environment(), sel);
+                Log.i(TAG, "starting GPU host with driver: " + sel.label);
+                Process p = b.start();
+                // It listens once it has its device: a moment where there is one.
+                for (int i = 0; i < 150 && p.isAlive(); i++) {
+                    if (says(log, "listening on")) {
+                        GpuDriver.recordResult(c, sel, log, true);
+                        Log.i(TAG, "the GPU's host is up (" + sel.label + ")");
+                        return options(c);
+                    }
+                    Thread.sleep(100);
                 }
-                Thread.sleep(100);
+                stopProcess(p);
+                GpuDriver.recordResult(c, sel, log, false);
+                Log.w(TAG, "GPU host failed with " + sel.label + " (files/gpu-host.log)");
             }
-            p.destroy();
             Log.w(TAG, "the GPU's host did not start (files/gpu-host.log): drawing on the CPU");
         } catch (IOException | InterruptedException e) {
             Log.w(TAG, "no GPU's host: drawing on the CPU", e);
@@ -98,27 +106,46 @@ final class Gpu {
         if (!host.exists()) return Probe.NO_HOST;
         File dir = new File(Kernel.home(c), "gpu"), log = new File(Kernel.home(c), "gpu-probe.log");
         new File(dir, "tmp").mkdirs();
-        log.delete();
-        Process p = null;
-        try {
-            ProcessBuilder b = new ProcessBuilder(host.getPath(), "-v", SOCKET + "-probe")
-                    .directory(dir)
-                    .redirectErrorStream(true)
-                    .redirectOutput(log);
-            b.environment().put("HOME", dir.getPath());
-            b.environment().put("TMPDIR", new File(dir, "tmp").getPath());
-            p = b.start();
-            for (int i = 0; i < 150 && p.isAlive(); i++) {
-                if (says(log, "listening on")) return Probe.YES;
-                Thread.sleep(100);
+        List<GpuDriver.Selection> plan = GpuDriver.plan(c);
+        for (GpuDriver.Selection sel : plan) {
+            log.delete();
+            Process p = null;
+            try {
+                ProcessBuilder b = new ProcessBuilder(host.getPath(), "-v", SOCKET + "-probe")
+                        .directory(dir)
+                        .redirectErrorStream(true)
+                        .redirectOutput(log);
+                b.environment().put("HOME", dir.getPath());
+                b.environment().put("TMPDIR", new File(dir, "tmp").getPath());
+                GpuDriver.applyEnv(c, dir, b.environment(), sel);
+                p = b.start();
+                for (int i = 0; i < 150 && p.isAlive(); i++) {
+                    if (says(log, "listening on")) {
+                        GpuDriver.recordResult(c, sel, log, true);
+                        return Probe.YES;
+                    }
+                    Thread.sleep(100);
+                }
+                boolean ok = says(log, "listening on");
+                GpuDriver.recordResult(c, sel, log, ok);
+                if (ok) return Probe.YES;
+                Log.w(TAG, "GPU probe refused with " + sel.label + " (files/gpu-probe.log)");
+            } catch (IOException | InterruptedException e) {
+                Log.w(TAG, "the GPU's host did not start (" + sel.label + ")", e);
+            } finally {
+                if (p != null) stopProcess(p);
             }
-            Log.w(TAG, "the GPU's host did not start (files/gpu-probe.log)");
-            return says(log, "listening on") ? Probe.YES : Probe.REFUSED;
-        } catch (IOException | InterruptedException e) {
-            Log.w(TAG, "the GPU's host did not start", e);
-            return Probe.REFUSED;
-        } finally {
-            if (p != null) p.destroy();
+        }
+        return Probe.REFUSED;
+    }
+
+    private static void stopProcess(Process p) {
+        p.destroy();
+        try {
+            if (!p.waitFor(2, java.util.concurrent.TimeUnit.SECONDS)) p.destroyForcibly();
+        } catch (InterruptedException e) {
+            p.destroyForcibly();
+            Thread.currentThread().interrupt();
         }
     }
 

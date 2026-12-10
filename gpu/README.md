@@ -274,9 +274,29 @@ wants Mesa's KosmicKrisp driver beside the executable (`libvulkan_kosmickrisp.dy
 `libvulkan.1.dylib`), and its build wants `ld.lld` and `lld-link` on the path (the NDK
 has them).
 
+## Snapdragon 8 Gen 2 (Adreno 740) & Mesa Turnip
+
+Qualcomm's stock Vulkan driver on Snapdragon 8 Gen 2 (SM8550 / Adreno 740) does not report
+`shaderInt64`, which `metal2vulkan` requires for 64-bit buffer device addresses. To run hardware
+rendering on Adreno 740 (and other Adreno GPUs whose stock driver is below the floor), the app
+bundles `libadrenotools` (`scripts/build-gpu.sh adrenotools`) and Mesa Turnip 26.3.0-devel
+(`scripts/build-gpu.sh turnip`, `libvulkan_freedreno.so`, Vulkan 1.4 with `shaderInt64`,
+`storageBuffer8BitAccess`, and `VK_EXT_attachment_feedback_loop_layout`):
+
+- `metal2vulkan-runtime` treats `VK_EXT_calibrated_timestamps` as optional (and leaves it disabled
+  on Android Mesa Turnip KGSL where the timestamp ioctl is unimplemented), falling back to
+  completion-anchored GPU timestamp spans.
+- `reims-vgpu-vulkan` loads `libadrenotools.so` on Android when `IDROID_VK_DRIVER_DIR` and
+  `IDROID_VK_DRIVER_LIB` are set (inherited by `reims-vgpu-compile`), opening Android's
+  `libvulkan.so` with the custom ICD while keeping `VK_KHR_android_surface` swapchain support.
+- In the app (`Settings -> GPU driver`), **Auto** mode automatically selects bundled Turnip on
+  Snapdragon 8 Gen 2 (and falls back to Turnip on other Adreno GPUs if the system driver is
+  refused). Users can also import newer AdrenoTools `.zip` packages, toggle the Samsung OneUI UBWC
+  fix (`FD_DEV_FEATURES=enable_tp_ubwc_flag_hint=1`), or enable Adreno KGSL turbo clocks.
+
 ## Licenses
 
 reims-vgpu and metal2vulkan are their authors', each under the GNU GPL version 2 or later
 or the GNU LGPL version 3 or later, at the user's choice. The patches here are changes to
 them and carry their licenses. `gpu-host` includes reims-vgpu's wire and kext headers and
-links its library.
+links its library. `libadrenotools` and `liblinkernsbypass` are BSD-2-Clause; Mesa Turnip is MIT.

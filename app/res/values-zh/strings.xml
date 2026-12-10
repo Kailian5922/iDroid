@@ -38,6 +38,7 @@
     <string name="gpu_body">iOS 尽量用这台设备的 GPU 绘制。没有 GPU 时 iOS 用处理器绘制：能用，但很慢。</string>
     <string name="gpu_checking">正在检测 GPU…</string>
     <string name="gpu_ok">GPU 可以为 iOS 绘制。</string>
+    <string name="gpu_ok_driver">GPU 可以为 iOS 绘制（%1$s）。</string>
     <string name="gpu_no_host">这个版本的 App 不带 GPU 支持：iOS 将用处理器绘制。</string>
     <string name="gpu_refused">GPU 无法为 iOS 绘制：iOS 将用处理器绘制（较慢）。</string>
 
@@ -157,5 +158,42 @@
     <string name="update_latest">%1$s 已是最新版本</string>
     <string name="update_available">有新版本 %1$s</string>
     <string name="update_failed">检查失败：%1$s</string>
+
+    <!-- GPU 驱动设置（SettingsActivity、GpuDriver）。 -->
+    <string name="settings_gpu">GPU 驱动</string>
+    <string name="gpu_settings_intro">骁龙 8 Gen 2（Adreno 740）的系统原生高通 Vulkan 驱动不支持 shaderInt64，因此通过 libadrenotools 加载 Mesa Turnip 驱动来启用 GPU 加速。修改设置后在下次启动 iOS 时生效。</string>
+    <string name="gpu_settings_section_mode">驱动模式</string>
+    <string name="gpu_mode_auto">自动（推荐）</string>
+    <string name="gpu_mode_auto_detail">在骁龙 8 Gen 2 和不支持的 Adreno 显卡上自动启用 Mesa Turnip，其他设备使用系统驱动</string>
+    <string name="gpu_mode_turnip">内置 Mesa Turnip</string>
+    <string name="gpu_mode_custom">自定义 AdrenoTools 驱动</string>
+    <string name="gpu_mode_custom_empty">尚未导入自定义驱动</string>
+    <string name="gpu_mode_system">系统原生 Vulkan 驱动</string>
+    <string name="gpu_mode_system_detail">直接使用 Android 系统内置的 Vulkan 驱动</string>
+    <string name="gpu_settings_section_actions">驱动管理</string>
+    <string name="gpu_import_driver">导入 AdrenoTools 驱动（.zip）</string>
+    <string name="gpu_import_detail">导入更新的 Turnip 或自定义 AdrenoTools 驱动压缩包</string>
+    <string name="gpu_importing">正在导入驱动…</string>
+    <string name="gpu_import_ok">已导入：%1$s</string>
+    <string name="gpu_import_failed">导入失败：%1$s</string>
+    <string name="gpu_remove_custom">移除自定义驱动</string>
+    <string name="gpu_test_now">测试 GPU 加速</string>
+    <string name="gpu_test_detail">使用当前驱动快速检测 Vulkan 支持</string>
+    <string name="gpu_test_running">正在测试 GPU…</string>
+    <string name="gpu_test_ok">通过：%1$s</string>
+    <string name="gpu_test_refused">未通过：%1$s</string>
+    <string name="gpu_clear_cache">清理着色器缓存</string>
+    <string name="gpu_clear_cache_detail">清除已编译的 Vulkan 管线缓存</string>
+    <string name="gpu_cache_cleared">着色器缓存已清理</string>
+    <string name="gpu_settings_section_tweaks">Adreno / Turnip 选项</string>
+    <string name="gpu_oneui_ubwc">三星 OneUI UBWC 修复</string>
+    <string name="gpu_oneui_ubwc_detail">设置 FD_DEV_FEATURES=enable_tp_ubwc_flag_hint=1（三星 S23 / OneUI 6.1+ 若出现花屏请开启）</string>
+    <string name="gpu_turbo">Adreno 满血频率（Turbo）</string>
+    <string name="gpu_turbo_detail">请求 KGSL 最高 GPU 频率（性能更强，但发热与耗电会增加）</string>
+    <string name="gpu_toggle_on">已开启</string>
+    <string name="gpu_toggle_off">已关闭</string>
+    <string name="gpu_status_active">上次生效：%1$s</string>
+    <string name="gpu_status_sd8g2">已检测到骁龙 8 Gen 2（Adreno 740）— 推荐使用 Mesa Turnip</string>
+    <string name="gpu_status_adreno">已检测到高通 Adreno GPU</string>
 
 </resources>

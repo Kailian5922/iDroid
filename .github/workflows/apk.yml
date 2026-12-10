@@ -55,7 +55,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             work/src/reims-vgpu/target
-          key: gpu-${{ hashFiles('scripts/gpu-sources.sh', 'gpu/patches/*') }}
+            work/cache/turnip
+          key: gpu-${{ hashFiles('scripts/gpu-sources.sh', 'scripts/build-gpu.sh', 'gpu/patches/*') }}
           restore-keys: gpu-
 
       - name: GPU sources
@@ -72,8 +73,8 @@ jobs:
           scripts/build-audio.sh
           scripts/build-installer.sh
           scripts/build-dns.sh
-      - name: GPU library, Metal bundle, host
-        run: JOBS=$(sysctl -n hw.ncpu) scripts/build-gpu.sh lib bundle host
+      - name: GPU library, Metal bundle, host, adrenotools, Turnip
+        run: JOBS=$(sysctl -n hw.ncpu) scripts/build-gpu.sh lib bundle host adrenotools turnip
 
       - name: Signing key
         env:
