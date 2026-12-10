@@ -20,17 +20,19 @@
     <string name="device_body">iOS runs directly on this device\'s processor. It needs:</string>
     <string name="device_cpu">Processor</string>
     <string name="device_cpu_ok">64-bit ARM with the instructions iOS uses</string>
+    <string name="device_cpu_emulated">Without %1$s: done in software. iOS may start more slowly.</string>
     <string name="device_cpu_bad">Missing: %1$s. iOS cannot run on this processor.</string>
     <string name="device_cpu_not64">Not a 64-bit ARM processor. iOS cannot run on it.</string>
     <string name="device_kernel">Linux kernel</string>
     <string name="device_kernel_ok">%1$s</string>
-    <string name="device_kernel_bad">%1$s: 5.13 or later is needed. A system update may bring one.</string>
+    <string name="device_kernel_bad">%1$s: %2$s or later is needed. A system update may bring one.</string>
     <string name="device_memory">Memory</string>
     <string name="device_memory_ok">%1$s</string>
     <string name="device_memory_low">%1$s: 8 GB is recommended. iOS may be slow, or Android may stop it.</string>
     <string name="device_storage">Free storage</string>
     <string name="device_storage_ok">%1$s free</string>
     <string name="device_storage_low">%1$s free: %2$s are needed. Free some space, then check again.</string>
+    <string name="device_storage_local">%1$s free: enough to install from an IPSW on the phone. Downloading it needs %2$s.</string>
     <string name="device_storage_installed">%1$s free (the firmware is installed)</string>
     <string name="device_unsupported">This device cannot run iOS.</string>
 
@@ -38,6 +40,7 @@
     <string name="gpu_body">iOS draws with this device\'s GPU where it can. Without it, iOS draws on the processor: it works, but slowly.</string>
     <string name="gpu_checking">Checking the GPU…</string>
     <string name="gpu_ok">The GPU can draw for iOS.</string>
+    <string name="gpu_ok_driver">The GPU can draw for iOS (%1$s).</string>
     <string name="gpu_no_host">This build of the app has no GPU support: iOS will draw on the processor.</string>
     <string name="gpu_refused">The GPU cannot draw for iOS: iOS will draw on the processor (slower).</string>
 
@@ -115,6 +118,12 @@
     <string name="ipa_no_space">Not enough storage: %1$s needed, %2$s free.</string>
     <string name="ipa_read_failed">Could not read %1$s.</string>
 
+    <string name="local_open">Open local IPSW</string>
+    <string name="local_install">Preparing from local IPSW</string>
+    <string name="local_cancel">Cancel preparation</string>
+    <string name="local_hint">Select the original iPhone 14 IPSW from local storage. Small Apple key requests may still be needed.</string>
+
+
     <!-- The settings (SettingsActivity), from a long press on the app's icon. -->
     <string name="settings_title">Settings</string>
     <string name="settings_version">Version %1$s</string>
@@ -152,4 +161,42 @@
     <string name="update_latest">Version %1$s is the latest</string>
     <string name="update_available">Version %1$s is available</string>
     <string name="update_failed">Could not check: %1$s</string>
+
+    <!-- GPU driver settings (SettingsActivity, GpuDriver). -->
+    <string name="settings_gpu">GPU driver</string>
+    <string name="gpu_settings_intro">Snapdragon 8 Gen 2 (Adreno 740) uses Mesa Turnip via libadrenotools because Qualcomm\'s stock Adreno 740 Vulkan driver lacks shaderInt64. Changes take effect on the next iOS start.</string>
+    <string name="gpu_settings_section_mode">Driver mode</string>
+    <string name="gpu_mode_auto">Auto (Recommended)</string>
+    <string name="gpu_mode_auto_detail">Automatically uses Mesa Turnip on Snapdragon 8 Gen 2 and unsupported Adreno GPUs, or System Vulkan elsewhere</string>
+    <string name="gpu_mode_turnip">Bundled Mesa Turnip</string>
+    <string name="gpu_mode_custom">Custom AdrenoTools driver</string>
+    <string name="gpu_mode_custom_empty">No custom driver imported yet</string>
+    <string name="gpu_mode_system">System Vulkan driver</string>
+    <string name="gpu_mode_system_detail">Use Android\'s built-in Vulkan driver directly</string>
+    <string name="gpu_settings_section_actions">Manage driver</string>
+    <string name="gpu_import_driver">Import AdrenoTools driver (.zip)</string>
+    <string name="gpu_import_detail">Load a newer Turnip or custom AdrenoTools ZIP package</string>
+    <string name="gpu_importing">Importing driver…</string>
+    <string name="gpu_import_ok">Imported: %1$s</string>
+    <string name="gpu_import_failed">Import failed: %1$s</string>
+    <string name="gpu_remove_custom">Remove custom driver</string>
+    <string name="gpu_test_now">Test GPU acceleration</string>
+    <string name="gpu_test_detail">Run a quick Vulkan probe with the selected driver</string>
+    <string name="gpu_test_running">Testing GPU…</string>
+    <string name="gpu_test_ok">Passed: %1$s</string>
+    <string name="gpu_test_refused">Refused: %1$s</string>
+    <string name="gpu_clear_cache">Clear shader cache</string>
+    <string name="gpu_clear_cache_detail">Remove compiled Vulkan pipeline caches</string>
+    <string name="gpu_cache_cleared">Shader cache cleared</string>
+    <string name="gpu_settings_section_tweaks">Adreno / Turnip options</string>
+    <string name="gpu_oneui_ubwc">Samsung OneUI UBWC fix</string>
+    <string name="gpu_oneui_ubwc_detail">Sets FD_DEV_FEATURES=enable_tp_ubwc_flag_hint=1 (enable if Galaxy S23 / OneUI 6.1+ shows visual artifacts)</string>
+    <string name="gpu_turbo">Adreno turbo clocks</string>
+    <string name="gpu_turbo_detail">Requests maximum KGSL GPU clocks (higher performance, higher heat/battery use)</string>
+    <string name="gpu_toggle_on">On</string>
+    <string name="gpu_toggle_off">Off</string>
+    <string name="gpu_status_active">Last active: %1$s</string>
+    <string name="gpu_status_sd8g2">Detected Snapdragon 8 Gen 2 (Adreno 740) — Mesa Turnip recommended</string>
+    <string name="gpu_status_adreno">Detected Qualcomm Adreno GPU</string>
+
 </resources>

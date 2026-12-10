@@ -1,3 +1,16 @@
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index 7b9b1ecea27c79324a0aedf2abc424d2f25a56a2..f2f9085824c3123a191cbdfd35c72ecdd04fa5c2 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -7138,7 +7138,7 @@ Presenting runs on the runtime's own device; nothing is exported or imported.
+ | `VK_KHR_surface` | instance | presenting |
+ | `VK_KHR_swapchain` | device | presenting |
+ | `VK_EXT_robustness2` | device | null descriptors, and image reads out of range answered by the device |
+-| `VK_EXT_calibrated_timestamps` | device | GPU times on the host clock: the device calibrates its own clock (`VK_TIME_DOMAIN_DEVICE_EXT`) with the host's (`floor::TIME_DOMAINS`) |
++| `VK_EXT_calibrated_timestamps` | device, where calibrated | GPU times on the host clock: the device calibrates its own clock (`VK_TIME_DOMAIN_DEVICE_EXT`) with the host's (`floor::TIME_DOMAINS`) |
+ | `VK_EXT_line_rasterization` | device | lines drawn by Bresenham's rule, through `bresenhamLines` below; every venue's driver lists this name (RADV, ANV, lavapipe, NVIDIA's, KosmicKrisp, and the UHD 630's Windows driver, a Vulkan 1.3 device) |
+ | `VK_KHR_shader_maximal_reconvergence` | device, where listed | SIMD groups that reconverge as Metal's do |
+ | `VK_KHR_shader_subgroup_uniform_control_flow` | device, where listed | SIMD groups' reconvergence where maximal reconvergence is not offered |
 diff --git a/crates/metal2vulkan-runtime/src/blit.rs b/crates/metal2vulkan-runtime/src/blit.rs
 index 7425666788532998c67a50129adf63e250d3d623..c287f94a1d5bbadfa23bb9c7487e2313e0752cd8 100644
 --- a/crates/metal2vulkan-runtime/src/blit.rs
@@ -31,11 +44,282 @@ index 7425666788532998c67a50129adf63e250d3d623..c287f94a1d5bbadfa23bb9c7487e2313
              );
              device.cmd_pipeline_barrier2(
                  command,
+diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
+index a4b510afd6e73bde83b9c8b1375d338b150075ef..a9d05924f80e5fda203da686c8d355f3bc6c6290 100644
+--- a/crates/metal2vulkan-runtime/src/cache.rs
++++ b/crates/metal2vulkan-runtime/src/cache.rs
+@@ -21,17 +21,19 @@
+ //!
+ //! The reaper writes the cache's data over the blob, a temporary file renamed over it and never
+ //! appended to, once creation is quiet (no creation running and none for [`QUIET_NANOS`]) after a
+-//! creation: at most once a quiet period, and only where the size the driver gives at least
+-//! doubled since the last write, so a run that makes nothing new writes nothing. The reaper's end,
++//! creation: at most once a quiet period, and only where the size the driver gives grew by at
++//! least a quarter ([`WRITE_GROWTH_QUARTERS`]) since the last write, so a run that makes nothing
++//! new writes nothing. The reaper's end,
+ //! at a quiesce or at the device's teardown, writes it once more where the size changed at all,
+ //! so a process that ends after a quiesce, with no drop, keeps what it made: where a creation
+ //! still runs, it waits for it until the quiesce's deadline, past which it is skipped and counted
+ //! (`Metrics::pipeline_cache_writes_skipped`). The device's drop writes it where it changed since.
+-//! So the data of a device's writes over its life comes to at most three times the data it
+-//! leaves, where the cache stays within its bound: the looks' to at most twice the last one's,
+-//! and the last write's to what it leaves. A crash between writes loses the pipelines made since
+-//! the last, at most those made since the cache's size last doubled. No guest call waits for a
+-//! write.
++//! So the data of a device's writes over its life comes to at most six times the data it leaves,
++//! where the cache stays within its bound: the looks' to at most five times the last one's (each
++//! write at most four fifths of the next), and the last write's to what it leaves. A crash between
++//! writes loses the pipelines made since the last, at most a fifth of the cache. A host that is
++//! killed rather than quiesced (an Android app's, ended by the system or by force-stop) keeps all
++//! but those. No guest call waits for a write.
+ //!
+ //! **Reads exclude creations.** Every creation holds a lock shared ([`Caches::creations`]) from
+ //! before it takes a cache until it ends, and the reaper's look holds it exclusive around its
+@@ -167,6 +169,11 @@ pub(crate) const PIPELINE_CACHE_BOUND: u64 = 256 << 20;
+ /// How long pipeline creation stays quiet, no creation running and none ending, before the
+ /// reaper looks at the cache: 20 ms, in nanoseconds of [`host_time`].
+ const QUIET_NANOS: u64 = 20_000_000;
++/// How much the pipeline cache's size grows, in quarters of its size at the last write, before a
++/// look writes it again: 1, a quarter. Doubling (4) kept writes fewest, but a host that is killed
++/// rather than quiesced then lost up to half of what it compiled, every boot, which on a driver
++/// whose creates are slow (PowerVR's, tens of milliseconds each) is seconds of stalls again.
++const WRITE_GROWTH_QUARTERS: u64 = 1;
+ /// The age past which a blob's temporary file ([`write_whole`]) is a write's that ended before its
+ /// rename, its process killed or crashed, and the seed's prune removes it ([`prune_blobs`]): a
+ /// write's file lives only for that write. A younger one, of a write another process may still
+@@ -1763,7 +1770,7 @@ impl Caches {
+ 
+     /// On the reaper, creation quiet: where no creation began since, holds [`Caches::creations`]
+     /// exclusive while it reads the cache's size, and past the bound starts a fresh cache, else
+-    /// reads its data where it at least doubled since the last write; then lets
++    /// reads its data where it grew by [`WRITE_GROWTH_QUARTERS`] since the last write; then lets
+     /// creations go on, writes the blob, and destroys each replaced cache no creation holds. Where
+     /// a creation began since creation was quiet, the look is skipped and counted
+     /// (`Metrics::pipeline_cache_looks_skipped`), and the reaper looks again once creation is quiet
+@@ -1832,7 +1839,10 @@ impl Caches {
+         let written = lock(&self.pipelines).written;
+         let path = self
+             .blob_to_write()
+-            .filter(|_| size > written && size >= written.saturating_mul(2))?;
++            .filter(|_| {
++                size > written
++                    && size >= written.saturating_add(written / 4 * WRITE_GROWTH_QUARTERS)
++            })?;
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         counters.read_cache_data();
+         // SAFETY: the cache is the device's.
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index 2264105428cc67bdf82334234e35f8d3346d1af3..bf77dc825edb0009e4c3c35015bf887059632dc5 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -263,6 +263,9 @@ pub(crate) struct Building {
+     /// reaches every later command ([`Reach::Commands`]), whatever the command that pays it
+     /// names.
+     owed_all: bool,
++    /// A render pass ended with [`Metric::PassHomeBarriers`] (`ALL_COMMANDS -> ALL_COMMANDS`),
++    /// and no GPU command, signal, or split has been recorded since.
++    pass_home_ordered: bool,
+     /// A dispatch wrote since the last barrier that reached indirect argument reads: a barrier
+     /// between dispatches leaves them out unless the dispatch after it is indirect, so an
+     /// indirect dispatch after such a write needs one that reaches them.
+@@ -544,6 +547,7 @@ impl CommandBuffer {
+                         stamps: None,
+                         owed: None,
+                         owed_all: false,
++                        pass_home_ordered: false,
+                         args_unordered: false,
+                         bound: None,
+                         views: crate::bound::Held::default(),
+@@ -1259,6 +1263,7 @@ impl Building {
+                 // Its end barrier pays what is owed and starts the hazard sets again.
+                 self.owed = None;
+                 self.owed_all = false;
++                self.pass_home_ordered = false;
+                 self.args_unordered = false;
+                 if let Some(recorder) = &mut self.gpu.recorder {
+                     recorder.hazards.clear();
+@@ -1277,6 +1282,7 @@ impl Building {
+     /// on: one kept after the signal is kept for the command that splits
+     /// ([`keep_texture`](Self::keep_texture)).
+     fn split(&mut self) -> Result<(), Error> {
++        self.pass_home_ordered = false;
+         self.close(&[], None)?;
+         let last = self.last();
+         let mut next = Segment::default();
+@@ -1288,6 +1294,7 @@ impl Building {
+     }
+ 
+     fn wait(&mut self, event: &Arc<EventInner>, value: u64) -> Result<(), Error> {
++        self.pass_home_ordered = false;
+         let last = self.last();
+         if last.command.is_some() || !last.signals.is_empty() {
+             self.split()?;
+@@ -1297,6 +1304,7 @@ impl Building {
+     }
+ 
+     fn signal(&mut self, event: &Arc<EventInner>, value: u64) {
++        self.pass_home_ordered = false;
+         let signals = &mut self.last().signals;
+         match signals
+             .iter_mut()
+@@ -1341,6 +1349,7 @@ impl Building {
+         let command = self.current()?;
+         self.owed = None;
+         self.owed_all = false;
++        self.pass_home_ordered = false;
+         self.args_unordered = false;
+         self.hazards().clear();
+         Ok(command)
+@@ -1365,6 +1374,7 @@ impl Building {
+     /// The current segment's command buffer, begun where it has none. Commands after a signal go
+     /// in a new segment.
+     fn current(&mut self) -> Result<vk::CommandBuffer, Error> {
++        self.pass_home_ordered = false;
+         if !self.last().signals.is_empty() {
+             self.split()?;
+         }
+@@ -1511,9 +1521,21 @@ impl Building {
+     /// everything before it: the command that pays it reads them first, to count it by what that
+     /// command depends on.
+     pub(crate) fn owe(&mut self, cause: Owed) {
++        self.pass_home_ordered = false;
+         self.owed = Some(self.owed.map_or(cause, |owed| owed.min(cause)));
+     }
+ 
++    /// Marks that a render pass just ended with `PassHomeBarriers` (`ALL_COMMANDS -> ALL_COMMANDS`),
++    /// so an immediately following render pass needs no duplicate global memory barrier.
++    pub(crate) fn mark_pass_home_ordered(&mut self) {
++        self.pass_home_ordered = true;
++    }
++
++    /// Consumes and returns whether the immediately preceding action was `PassHomeBarriers`.
++    pub(crate) fn take_pass_home_ordered(&mut self) -> bool {
++        std::mem::replace(&mut self.pass_home_ordered, false)
++    }
++
+     /// A render pass ended with no attachment to move home: the barrier that orders it before
+     /// later commands is owed, recorded first by the segment's next command, reaching every later
+     /// command, or paid by the segment's end barrier where none follows. A command buffer that
+diff --git a/crates/metal2vulkan-runtime/src/complete.rs b/crates/metal2vulkan-runtime/src/complete.rs
+index 638cbd9eeb0cd19b3c9f8e8156009d7247fe6a54..641b0f23554c7adad22256266d67d9e347b96f49 100644
+--- a/crates/metal2vulkan-runtime/src/complete.rs
++++ b/crates/metal2vulkan-runtime/src/complete.rs
+@@ -863,7 +863,8 @@ pub(crate) fn run(core: Arc<Core>) {
+                 retire.iter().map(|retiree| retiree.stamps(&core)).collect();
+             let stamped = times::host_time();
+             let mut calibrated = stamped;
+-            if stamps.iter().any(Option::is_some)
++            if core.calibrated.is_some()
++                && stamps.iter().any(Option::is_some)
+                 && calibration.is_none_or(|last| {
+                     stamped.saturating_sub(last.host()) >= times::CALIBRATION_PERIOD
+                 })
+@@ -894,9 +895,13 @@ pub(crate) fn run(core: Arc<Core>) {
+                         last_end = Some(end);
+                     }
+                 }
+-                let times = stamps
+-                    .zip(calibration.as_mut())
+-                    .map(|(stamps, calibration)| calibration.place(&core.ticks, stamps, seen));
++                let times = stamps.map(|stamps| match calibration.as_mut() {
++                    Some(calibration) => calibration.place(&core.ticks, stamps, seen),
++                    None => {
++                        let span = core.ticks.span(stamps.0, stamps.1);
++                        (seen.saturating_sub(span), seen)
++                    }
++                });
+                 let early = retiree.value < retiree.last;
+                 if !early {
+                     for (queue, run) in deferred.drain(..) {
+@@ -924,14 +929,16 @@ pub(crate) fn run(core: Arc<Core>) {
+                         end,
+                     });
+                 }
+-                let own = own
+-                    .zip(calibration.as_ref())
+-                    .map(|((start, end), calibration)| {
+-                        (
+-                            calibration.at(&core.ticks, start),
+-                            calibration.at(&core.ticks, end),
+-                        )
+-                    });
++                let own = own.map(|(start, end)| match calibration.as_ref() {
++                    Some(calibration) => (
++                        calibration.at(&core.ticks, start),
++                        calibration.at(&core.ticks, end),
++                    ),
++                    None => {
++                        let span = core.ticks.span(start, end);
++                        (seen.saturating_sub(span), seen)
++                    }
++                });
+                 if let Some(span) = own.or(times) {
+                     spans.push(span);
+                 }
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..014e263d9f3c25a19caacaabd90e3f8f1fe4353c 100644
+index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..dd02a0079a8b76a0d336ff7b0d9fabd22974f611 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
-@@ -266,6 +266,9 @@ pub(crate) struct Core {
+@@ -38,7 +38,7 @@ use std::collections::HashMap;
+ use std::ffi::{c_char, CString};
+ use std::path::PathBuf;
+ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+-use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
++use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, Weak};
+ use std::thread::{self, JoinHandle};
+ use std::time::{Duration, Instant};
+ 
+@@ -244,6 +244,49 @@ fn role(core: &Arc<Core>) -> Role {
+     }
+ }
+ 
++#[derive(Clone, PartialEq, Eq, Hash)]
++struct ImageFormatKey {
++    format: vk::Format,
++    ty: vk::ImageType,
++    tiling: vk::ImageTiling,
++    usage: vk::ImageUsageFlags,
++    flags: vk::ImageCreateFlags,
++    view_formats: Vec<vk::Format>,
++}
++
++/// Extracts an immutable cache key for `info` when its `p_next` chain contains at most
++/// `VkImageFormatListCreateInfo`. Returns `None` if any other extension struct is chained.
++fn image_format_cache_key(info: &vk::PhysicalDeviceImageFormatInfo2<'_>) -> Option<ImageFormatKey> {
++    let mut view_formats = Vec::new();
++    let mut next = info.p_next as *const vk::BaseInStructure<'_>;
++    while !next.is_null() {
++        // SAFETY: `info.p_next` points to a valid chain of Vulkan input structures for the call.
++        let header = unsafe { &*next };
++        match header.s_type {
++            vk::StructureType::IMAGE_FORMAT_LIST_CREATE_INFO => {
++                // SAFETY: `s_type` identifies `VkImageFormatListCreateInfo`.
++                let list = unsafe { &*(next.cast::<vk::ImageFormatListCreateInfo<'_>>()) };
++                if list.view_format_count > 0 && !list.p_view_formats.is_null() {
++                    for i in 0..list.view_format_count as usize {
++                        // SAFETY: `p_view_formats` holds `view_format_count` formats.
++                        view_formats.push(unsafe { *list.p_view_formats.add(i) });
++                    }
++                }
++            }
++            _ => return None,
++        }
++        next = header.p_next;
++    }
++    Some(ImageFormatKey {
++        format: info.format,
++        ty: info.ty,
++        tiling: info.tiling,
++        usage: info.usage,
++        flags: info.flags,
++        view_formats,
++    })
++}
++
+ /// The device itself: what the runtime's threads, every block and every object a command buffer
+ /// keeps hold.
+ pub(crate) struct Core {
+@@ -266,11 +309,14 @@ pub(crate) struct Core {
      /// requirements allow.
      pub(crate) device_local: u32,
      unified_memory: bool,
@@ -45,7 +329,35 @@ index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..014e263d9f3c25a19caacaabd90e3f8f
      pub(crate) counters: Counters,
      /// What the device's timestamps count.
      pub(crate) ticks: Ticks,
-@@ -941,6 +944,9 @@ impl Device {
+-    /// `VK_EXT_calibrated_timestamps`, the floor's: the GPU's clock read with the host's.
+-    pub(crate) calibrated: ash::ext::calibrated_timestamps::Device,
++    /// `VK_EXT_calibrated_timestamps`, where enabled: the GPU's clock read with the host's.
++    pub(crate) calibrated: Option<ash::ext::calibrated_timestamps::Device>,
+     /// Device creation enabled the attachment feedback loop (`floor::Capabilities::feedback_loop`):
+     /// a draw reads an attachment of its pass with the image in the feedback layout, through a
+     /// pipeline of a state whose functions can read a texture, which takes the loop's colour flag
+@@ -430,6 +476,9 @@ pub(crate) struct Core {
+     pub(crate) constexprs: Mutex<HashMap<(u32, [u64; 2]), Constexpr>>,
+     /// [`Device::minimum_linear_texture_alignment`]'s answers, one per pixel format asked.
+     pub(crate) linear_alignments: Mutex<HashMap<metal2vulkan::metal::PixelFormat, u64>>,
++    /// [`Core::image_format_properties`]'s immutable-device answers (`VkPhysicalDeviceImageFormatInfo2`
++    /// with at most `VkImageFormatListCreateInfo` in `p_next`).
++    image_format_cache: RwLock<HashMap<ImageFormatKey, Option<vk::ImageFormatProperties>>>,
+     /// What a texture buffer's offset and width take
+     /// ([`Device::minimum_texture_buffer_alignment`]).
+     pub(crate) texels: crate::texture::TexelLimits,
+@@ -860,7 +909,9 @@ impl Device {
+             properties.properties.limits.timestamp_period,
+             families[family as usize].timestamp_valid_bits,
+         );
+-        let calibrated = ash::ext::calibrated_timestamps::Device::new(vk_instance, &device);
++        let calibrated = capabilities
++            .calibrated_timestamps
++            .then(|| ash::ext::calibrated_timestamps::Device::new(vk_instance, &device));
+         // SAFETY: the device was made from `raw` with `capabilities.extensions`.
+         let imports = unsafe {
+             Imports::new(
+@@ -941,6 +992,9 @@ impl Device {
              arena_budget: crate::arena::budget(&capabilities.memory, max_block_len),
              max_framebuffer: [limits.max_framebuffer_width, limits.max_framebuffer_height],
          };
@@ -55,7 +367,7 @@ index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..014e263d9f3c25a19caacaabd90e3f8f
          let resolve_modes = ResolveModes {
              depth: vulkan12.supported_depth_resolve_modes,
              stencil: vulkan12.supported_stencil_resolve_modes,
-@@ -978,6 +984,7 @@ impl Device {
+@@ -978,6 +1032,7 @@ impl Device {
              coherence: crate::coherence::Coherence::of(&capabilities.memory, memory_types, atom),
              device_local,
              unified_memory,
@@ -63,7 +375,51 @@ index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..014e263d9f3c25a19caacaabd90e3f8f
              counters,
              ticks,
              calibrated,
-@@ -2031,6 +2038,14 @@ impl Core {
+@@ -1042,6 +1097,7 @@ impl Device {
+             samplers: Mutex::new(SamplerTable::new(sampler_cap)),
+             constexprs: Mutex::new(HashMap::new()),
+             linear_alignments: Mutex::new(HashMap::new()),
++            image_format_cache: RwLock::new(HashMap::new()),
+             texels,
+             copied_overs: AtomicUsize::new(0),
+             limits,
+@@ -1975,15 +2031,33 @@ impl Core {
+         {
+             return None;
+         }
++        let key = image_format_cache_key(info);
++        if let Some(key) = &key {
++            let cache = self
++                .image_format_cache
++                .read()
++                .unwrap_or_else(PoisonError::into_inner);
++            if let Some(&cached) = cache.get(key) {
++                return cached;
++            }
++        }
+         let mut properties = vk::ImageFormatProperties2::default();
+         // SAFETY: the physical device is the instance's, which is Vulkan 1.3.
+-        unsafe {
++        let queried = unsafe {
+             self.instance
+                 .vk()
+                 .get_physical_device_image_format_properties2(self.physical, info, &mut properties)
+         }
+         .ok()
+-        .map(|()| properties.image_format_properties)
++        .map(|()| properties.image_format_properties);
++        if let Some(key) = key {
++            let mut cache = self
++                .image_format_cache
++                .write()
++                .unwrap_or_else(PoisonError::into_inner);
++            cache.insert(key, queried);
++        }
++        queried
+     }
+ 
+     /// The device's features for `format`: its linear tiling's, then its optimal tiling's.
+@@ -2031,6 +2105,14 @@ impl Core {
          self.unified_memory
      }
  
@@ -339,6 +695,194 @@ index 066945f6a9e8d94b8bf63a2e3608f190c9acba74..b2b179eaa2bcff018fbca5111c4e7eb9
          }
          if let Some(zeros) = zeros.filter(|_| !copies.is_empty()) {
              device.cmd_copy_buffer(command, zeros, buffer, &copies);
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index ce0d17137ac7e72d8f23b924c25fda476ecf8b31..d80a7e37822eb967c6f41df912b05c32ed88840c 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -25,19 +25,23 @@ pub const INSTANCE_EXTENSIONS: &[&CStr] = &[ash::khr::surface::NAME];
+ pub const OPTIONAL_INSTANCE_EXTENSIONS: &[&CStr] = &[ash::khr::portability_enumeration::NAME];
+ 
+ /// The device extensions the runtime requires and device creation enables: presenting, null
+-/// descriptors and image reads out of range answered by the device, the GPU's clock read with
+-/// the host's, for GPU times on the host clock ([`host_time`](crate::host_time)), and lines drawn
++/// descriptors and image reads out of range answered by the device, and lines drawn
+ /// by Bresenham's rule, Metal's (`VK_EXT_line_rasterization`'s `bresenhamLines`).
+ pub const DEVICE_EXTENSIONS: &[&CStr] = &[
+     ash::khr::swapchain::NAME,
+     ash::ext::robustness2::NAME,
+-    ash::ext::calibrated_timestamps::NAME,
+     ash::ext::line_rasterization::NAME,
+ ];
+ 
+-/// No Metal counterpart: the time domains the floor requires the device to calibrate together: its
+-/// own clock, and the host clock of [`host_time`](crate::host_time)
+-/// ([`HOST_DOMAIN`](crate::HOST_DOMAIN)).
++/// The device extension of calibrated timestamps (`VK_EXT_calibrated_timestamps`): device creation
++/// enables it where the device lists it and calibrates both [`TIME_DOMAINS`] together (and not on
++/// Android Mesa Turnip KGSL, where the ioctl is unimplemented). Without it, GPU spans are anchored
++/// to completion host time.
++pub const CALIBRATED_TIMESTAMPS_EXTENSIONS: &[&CStr] = &[ash::ext::calibrated_timestamps::NAME];
++
++/// No Metal counterpart: the time domains the device calibrates together when
++/// [`CALIBRATED_TIMESTAMPS_EXTENSIONS`] is enabled: its own clock, and the host clock of
++/// [`host_time`](crate::host_time) ([`HOST_DOMAIN`](crate::HOST_DOMAIN)).
+ pub const TIME_DOMAINS: [vk::TimeDomainKHR; 2] =
+     [vk::TimeDomainKHR::DEVICE, crate::times::HOST_DOMAIN];
+ 
+@@ -953,6 +957,7 @@ fn named_features() -> impl Iterator<Item = (&'static Feature, VkFeature)> {
+ pub(crate) fn creation_extensions() -> impl Iterator<Item = &'static CStr> {
+     (DEVICE_EXTENSIONS.iter())
+         .chain(OPTIONAL_EXTENSIONS)
++        .chain(CALIBRATED_TIMESTAMPS_EXTENSIONS)
+         .chain(ATTACHMENT_READ_EXTENSIONS)
+         .chain(BORDER_SWIZZLE_EXTENSIONS)
+         .chain(BARYCENTRIC_EXTENSIONS)
+@@ -1168,6 +1173,10 @@ pub struct Capabilities {
+     /// takes the offset as its own `Offset` operand. Where it is false, the sample branches over
+     /// the offset's values, each branch with its value as `ConstOffset`.
+     pub texel_offset_operand: bool,
++    /// `VK_EXT_calibrated_timestamps` with both [`TIME_DOMAINS`]: GPU timestamps are placed on
++    /// the host clock by calibrating the device and host clocks together. Where false (for example
++    /// on Android Mesa Turnip on Adreno 740), GPU spans are anchored to completion host time.
++    pub calibrated_timestamps: bool,
+     /// Always true: the floor's descriptor limits hold the sampled-texture array's second
+     /// elements, so a draw may read, through a texture, an attachment its own pass renders on
+     /// every device, as Metal reads a render target. It reads through the attachment feedback loop
+@@ -1188,13 +1197,14 @@ pub struct Capabilities {
+     /// mesh stages' three where the device lists `VK_EXT_mesh_shader` and reports all three.
+     pub features: Features,
+     /// The device extensions device creation enables: [`DEVICE_EXTENSIONS`], then each of
+-    /// [`OPTIONAL_EXTENSIONS`] the device lists, then [`ATTACHMENT_READ_EXTENSIONS`] where
+-    /// [`feedback_loop`](Self::feedback_loop) holds, then [`BORDER_SWIZZLE_EXTENSIONS`] where the
+-    /// device lists them and reports both the border swizzle's features, then
+-    /// [`BARYCENTRIC_EXTENSIONS`] where the device lists it and reports its feature, then
+-    /// [`INDIRECT_COMMANDS`] where the device lists both and reports their features
+-    /// ([`indirect_commands`](Self::indirect_commands)), then [`MESH_EXTENSIONS`] where the device
+-    /// lists it and reports its three features (`taskShader`, `meshShader` and
++    /// [`OPTIONAL_EXTENSIONS`] the device lists, then [`CALIBRATED_TIMESTAMPS_EXTENSIONS`] where
++    /// [`calibrated_timestamps`](Self::calibrated_timestamps) holds, then
++    /// [`ATTACHMENT_READ_EXTENSIONS`] where [`feedback_loop`](Self::feedback_loop) holds, then
++    /// [`BORDER_SWIZZLE_EXTENSIONS`] where the device lists them and reports both the border
++    /// swizzle's features, then [`BARYCENTRIC_EXTENSIONS`] where the device lists it and reports
++    /// its feature, then [`INDIRECT_COMMANDS`] where the device lists both and reports their
++    /// features ([`indirect_commands`](Self::indirect_commands)), then [`MESH_EXTENSIONS`] where
++    /// the device lists it and reports its three features (`taskShader`, `meshShader` and
+     /// `multiDrawIndirect`).
+     pub extensions: Vec<&'static CStr>,
+     /// The first queue family with graphics and compute, whose timestamps the floor checked.
+@@ -1223,6 +1233,7 @@ impl std::fmt::Debug for Capabilities {
+                 &self.subgroup_uniform_control_flow,
+             )
+             .field("texel_offset_operand", &self.texel_offset_operand)
++            .field("calibrated_timestamps", &self.calibrated_timestamps)
+             .field("attachment_reads", &self.attachment_reads)
+             .field("feedback_loop", &self.feedback_loop)
+             .field("extensions", &self.extensions)
+@@ -1533,11 +1544,6 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
+     if let Err(lacking) = choose(&device.memory, u32::MAX) {
+         missing.extend(lacking);
+     }
+-    for domain in TIME_DOMAINS {
+-        if !device.time_domains.contains(&domain) {
+-            missing.push(Missing::TimeDomain(time_domain_name(domain)));
+-        }
+-    }
+     let Some((queue_family, _)) = family.filter(|_| missing.is_empty()) else {
+         return Err(BelowFloor { missing });
+     };
+@@ -1553,6 +1559,17 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
+     }
+     let listed =
+         |extension: &CStr| (device.extensions.iter()).any(|name| name.as_c_str() == extension);
++    // Mesa Turnip on Android KGSL does not implement `kgsl_device_get_gpu_timestamp` and aborts if
++    // `vkGetCalibratedTimestampsEXT` is queried; keep calibrated timestamps disabled there even if
++    // a build advertises the extension.
++    let calibrated_timestamps = !(cfg!(target_os = "android")
++        && device.vulkan12.driver_id == vk::DriverId::MESA_TURNIP)
++        && CALIBRATED_TIMESTAMPS_EXTENSIONS
++            .iter()
++            .all(|&name| listed(name))
++        && TIME_DOMAINS
++            .iter()
++            .all(|domain| device.time_domains.contains(domain));
+     // The floor's limits hold the sampled-texture array's second elements
+     // (`arrays::SAMPLED_ELEMENTS`): every device that meets it reads attachments.
+     let attachment_reads = true;
+@@ -1619,6 +1636,7 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
+             .shader_subgroup_uniform_control_flow
+             == vk::TRUE,
+         texel_offset_operand: features.maintenance8.maintenance8 == vk::TRUE,
++        calibrated_timestamps,
+         attachment_reads,
+         feedback_loop,
+         features,
+@@ -1629,6 +1647,11 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
+                     .iter()
+                     .filter(|&&extension| listed(extension)),
+             )
++            .chain(
++                CALIBRATED_TIMESTAMPS_EXTENSIONS
++                    .iter()
++                    .filter(|_| calibrated_timestamps),
++            )
+             .chain(ATTACHMENT_READ_EXTENSIONS.iter().filter(|_| feedback_loop))
+             .chain(BORDER_SWIZZLE_EXTENSIONS.iter().filter(|_| border_swizzle))
+             .chain(BARYCENTRIC_EXTENSIONS.iter().filter(|_| barycentric))
+@@ -1923,6 +1946,7 @@ pub(crate) fn vulkan_name(member: &str) -> String {
+ }
+ 
+ /// The Vulkan name of a time domain of [`TIME_DOMAINS`].
++#[allow(dead_code)]
+ pub(crate) fn time_domain_name(domain: vk::TimeDomainKHR) -> &'static str {
+     match domain {
+         vk::TimeDomainKHR::DEVICE => "VK_TIME_DOMAIN_DEVICE_EXT",
+diff --git a/crates/metal2vulkan-runtime/src/instance.rs b/crates/metal2vulkan-runtime/src/instance.rs
+index 86ea85bb8750c9a618a04786fb2d3a8a9c3821bf..c137ff46668b0dbfecdec392232b62a5df2d6bb4 100644
+--- a/crates/metal2vulkan-runtime/src/instance.rs
++++ b/crates/metal2vulkan-runtime/src/instance.rs
+@@ -87,6 +87,42 @@ impl Instance {
+     ) -> Result<Instance, Error> {
+         // SAFETY: the loader at the caller's path is one, by the caller.
+         let entry = unsafe { load(loader) }.map_err(Error::Loader)?;
++        // SAFETY: `entry` is a live loader, and each driver stays loaded while the instance lives.
++        unsafe { Self::create(entry, extensions, drivers) }
++    }
++
++    /// No Metal counterpart: like [`Instance::new`], using a Vulkan loader already opened by the
++    /// caller and given by its `vkGetInstanceProcAddr` (for example Android's `libvulkan.so`
++    /// opened through `libadrenotools` with a custom Vulkan driver).
++    ///
++    /// # Safety
++    ///
++    /// `get_instance_proc_addr` is a Vulkan loader's `vkGetInstanceProcAddr`, whose library stays
++    /// loaded while the instance, or anything made from it, lives.
++    pub unsafe fn from_loader_proc_addr(
++        get_instance_proc_addr: vk::PFN_vkGetInstanceProcAddr,
++        extensions: &[&CStr],
++    ) -> Result<Instance, Error> {
++        // SAFETY: by the caller, a Vulkan loader's `vkGetInstanceProcAddr`.
++        let entry = unsafe {
++            ash::Entry::from_static_fn(ash::StaticFn {
++                get_instance_proc_addr,
++            })
++        };
++        // SAFETY: `entry` is a live Vulkan loader, by the caller.
++        unsafe { Self::create(entry, extensions, &[]) }
++    }
++
++    /// Creates the instance from an opened `entry` loader and optional exclusive `drivers`.
++    ///
++    /// # Safety
++    ///
++    /// `entry` is a live Vulkan loader and each of `drivers` stays loaded while the instance lives.
++    unsafe fn create(
++        entry: ash::Entry,
++        extensions: &[&CStr],
++        drivers: &[vk::PFN_vkGetInstanceProcAddr],
++    ) -> Result<Instance, Error> {
+         // SAFETY: the loader is loaded.
+         let loader = names(unsafe { entry.enumerate_instance_extension_properties(None) })?;
+         let mut offered = Vec::new();
 diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
 index e9d61d2ac604e26ceab20e83f8e39c050ff4c751..cc2e03c2d1bd84b81f4189fa952cc326f228bd33 100644
 --- a/crates/metal2vulkan-runtime/src/lib.rs
@@ -381,10 +925,18 @@ index 501fde870372321329312c40629048a296b9b5f9..4fb4d3c6ccb331f61b6eeb84f18b4cc4
      core.counters.count(Metric::PipelinesCreated);
      core.counters.rise(Gauge::Pipelines);
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
-index 63b1cdd6a74d4c71449f439f00995abbffec951f..655b666da34542a19911363e83e7342b537d774f 100644
+index 63b1cdd6a74d4c71449f439f00995abbffec951f..d29d352521c09cd2cb855acbc8dd61a4dcc9b262 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs
 +++ b/crates/metal2vulkan-runtime/src/render.rs
-@@ -2909,12 +2909,37 @@ impl RenderCompiled {
+@@ -419,6 +419,7 @@ impl Draws {
+     pub(crate) fn reads_textures(&self) -> bool {
+         (self.textures.iter()).any(|&(_, _, access)| access.reads())
+             || !self.fetched.is_empty()
++            || !self.planes_fetched.is_empty()
+             || self.reads_unbound
+     }
+ }
+@@ -2909,12 +2910,37 @@ impl RenderCompiled {
          if topology == vk::PrimitiveTopology::PATCH_LIST {
              info = info.tessellation_state(&tessellation);
          }
@@ -424,7 +976,7 @@ index 63b1cdd6a74d4c71449f439f00995abbffec951f..655b666da34542a19911363e83e7342b
      }
  }
  
-@@ -2973,6 +2998,13 @@ fn stage_module(
+@@ -2973,6 +2999,13 @@ fn stage_module(
      // translator's are, for the features device creation enabled.
      let module = unsafe { core.device.create_shader_module(&info, None) }
          .map_err(Error::vulkan("vkCreateShaderModule"))?;
@@ -438,6 +990,148 @@ index 63b1cdd6a74d4c71449f439f00995abbffec951f..655b666da34542a19911363e83e7342b
      Ok(Module {
          module,
          entry,
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 61b0456130da71e8dff08825e847f6be9ac3fb5e..f1e2117e24a339378d61cfc5d37b0dfad57e91bf 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -1157,6 +1157,7 @@ fn begin(
+     }
+     building.overs_before(overs(), false)?;
+     let opens = building.opens_command_buffer();
++    let already_ordered = building.take_pass_home_ordered();
+     let command = building.ordered_command()?;
+     // The attachments and resolve textures the pass writes, marked after `ordered_command`, which
+     // may have split the recording at a signal: the marks are the pass's own segment's
+@@ -1205,18 +1206,34 @@ fn begin(
+     let device = &core.device;
+     // A pass that opens its command buffer and moves no attachment needs no first barrier: each
+     // earlier command buffer on the queue ended with one that orders it before every later
+-    // command.
+-    if !(opens && away.is_empty()) {
+-        // SAFETY: the command buffer records outside any render pass and keeps each attachment's
+-        // texture until it retires; each attachment is in its home layout between commands,
+-        // which the barrier moves to the layout the pass names.
+-        unsafe {
+-            device.cmd_pipeline_barrier2(
+-                command,
+-                &vk::DependencyInfo::default()
+-                    .memory_barriers(&earlier)
+-                    .image_memory_barriers(&away),
+-            );
++    // command. Likewise when the preceding render pass just ended with `PassHomeBarriers`
++    // (`ALL_COMMANDS -> ALL_COMMANDS`) and no commands ran since: a second global memory barrier
++    // is redundant, and layout moves need no additional source cache flush.
++    if !((opens || already_ordered) && away.is_empty()) {
++        if already_ordered {
++            for b in &mut away {
++                b.src_access_mask = vk::AccessFlags2::NONE;
++            }
++            // SAFETY: as below; caches are already available/visible from the preceding pass's
++            // `PassHomeBarriers` global memory barrier.
++            unsafe {
++                device.cmd_pipeline_barrier2(
++                    command,
++                    &vk::DependencyInfo::default().image_memory_barriers(&away),
++                );
++            }
++        } else {
++            // SAFETY: the command buffer records outside any render pass and keeps each attachment's
++            // texture until it retires; each attachment is in its home layout between commands,
++            // which the barrier moves to the layout the pass names.
++            unsafe {
++                device.cmd_pipeline_barrier2(
++                    command,
++                    &vk::DependencyInfo::default()
++                        .memory_barriers(&earlier)
++                        .image_memory_barriers(&away),
++                );
++            }
+         }
+         building.count(Metric::PassStartBarriers);
+     }
+@@ -4573,19 +4590,12 @@ impl RenderCommandEncoder {
+             else {
+                 return fetched();
+             };
+-            // Without the loop, a colour the pass renders as its own input attachment, which the
+-            // function reads through that input where its word says so, is read in place: where
+-            // its image holds the format itself, so the input, an attachment view, reads what the
+-            // element reads (or its alpha in red, which the read moves to alpha).
++            // The subpass input can still serve a colour that has no usable sampled view.
+             let held = target.texture.emulation();
+-            if self.own_inputs()
++            let can_read_in_place = self.own_inputs()
+                 && draws.in_place_colors.binary_search(&color).is_ok()
+                 && crate::render_pass::own_input(target)
+-                && matches!(held, FormatEmulation::Direct | FormatEmulation::AlphaInRed)
+-            {
+-                found.in_place.colors.push(color);
+-                continue;
+-            }
++                && matches!(held, FormatEmulation::Direct | FormatEmulation::AlphaInRed);
+             let texture = &target.texture;
+             let a = &target.attachment;
+             let hazard = texture.hazard_id();
+@@ -4609,13 +4619,20 @@ impl RenderCommandEncoder {
+                     .filter(|t| t.texture.hazard_id() == hazard)
+                     .count()
+                     == 1 + planes;
++            let fetches_plane = draws.planes_fetched.binary_search(&color).is_ok();
++            // On the subpass path, prefer a synchronized copy for [[color(n)]] reads. Reading
++            // the same attachment in place can return garbage around partially covered pixels.
++            if can_read_in_place && (!readable || fetches_plane) {
++                found.in_place.colors.push(color);
++                continue;
++            }
+             if !readable {
+                 return fetched();
+             }
+             // Its alpha plane, read through its set-2 element, which holds the plane at home in
+             // the feedback layout, the layout the pass renders it in: where the device's image
+             // format query made the plane so (`Plan::plane_loop`).
+-            if draws.planes_fetched.binary_search(&color).is_ok() {
++            if fetches_plane {
+                 let looped = vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
+                 let plane = (self.pass.planes.iter()).find(|p| p.texture.hazard_id() == hazard);
+                 if !texture.looped() || plane.is_none_or(|p| p.layout != looped) {
+@@ -4646,6 +4663,29 @@ impl RenderCommandEncoder {
+                 });
+             }
+         }
++        // Alpha-plane reads for `RGB10A8_2P_XR10` destination-alpha blends (without full
++        // framebuffer fetch): verify the alpha plane lives in the feedback layout and order draws.
++        for &color in &draws.planes_fetched {
++            if draws.fetched.binary_search(&color).is_ok() {
++                continue;
++            }
++            let Some(target) = self.pass.colors.get(color as usize).and_then(Option::as_ref) else {
++                continue;
++            };
++            let texture = &target.texture;
++            let hazard = texture.hazard_id();
++            let looped = vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
++            let plane = (self.pass.planes.iter()).find(|p| p.texture.hazard_id() == hazard);
++            if !texture.looped()
++                || TextureObject::gpu_resource_id(texture).index == 0
++                || plane.is_none_or(|p| p.layout != looped)
++            {
++                return Err(Error::Unsupported(Gap::Draw {
++                    kind: DrawKind::FetchedAttachment,
++                }));
++            }
++            found.reads = true;
++        }
+         Ok(found)
+     }
+ 
+@@ -5176,6 +5216,7 @@ impl RenderCommandEncoder {
+                 );
+             }
+             building.count(Metric::PassHomeBarriers);
++            building.mark_pass_home_ordered();
+         }
+         // A resolve into a resolve image copies its render area into the buffer's bytes, at the
+         // texture's pitch, after the barrier that moved the image home; the barrier that orders
 diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
 index 66108619bb8535f99482214ce4087aab59bd03ca..4e6038dd23655a1837c1c361910655fba000e345 100644
 --- a/crates/metal2vulkan-runtime/src/submit.rs
@@ -452,6 +1146,115 @@ index 66108619bb8535f99482214ce4087aab59bd03ca..4e6038dd23655a1837c1c361910655fb
          })
      }
  
+diff --git a/crates/metal2vulkan-runtime/src/tests/fetch.rs b/crates/metal2vulkan-runtime/src/tests/fetch.rs
+index 278decd83c21a8077e0642ed5371fb2892f118b4..44ef4292cd155bf82a878abb357dac8474b20414 100644
+--- a/crates/metal2vulkan-runtime/src/tests/fetch.rs
++++ b/crates/metal2vulkan-runtime/src/tests/fetch.rs
+@@ -98,10 +98,11 @@ mod on_device {
+         }
+     }
+ 
+-    /// Whether a fetch of `color` on `device` reads in place where the function's read may: the
+-    /// device has no feedback loop and its image takes the input attachment usage.
++    /// Without the loop, an input attachment is used only when there is no sampled copy path.
+     fn inputs(device: &Device, color: &Texture) -> bool {
+-        !device.core().feedback_loop && color.takes_input()
++        !device.core().feedback_loop
++            && color.takes_input()
++            && (!color.attachment_reads() || color.second_resource_id().index == 0)
+     }
+ 
+     /// A pass over `color`, cleared to `clear`, of `draws` draws of the triangle over the whole
+diff --git a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
+index 945e7bf920e5e959858539e5310fac73acf213fc..416e9c28d570993a8df197077e8231db73882fb4 100644
+--- a/crates/metal2vulkan-runtime/src/tests/floor.rs
++++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
+@@ -1311,7 +1311,6 @@ fn every_missing_item_is_named_at_once() {
+         [
+             Missing::Extension(ash::khr::swapchain::NAME),
+             Missing::Extension(ash::ext::robustness2::NAME),
+-            Missing::Extension(ash::ext::calibrated_timestamps::NAME),
+             Missing::Extension(ash::ext::line_rasterization::NAME),
+             feature("VkPhysicalDeviceFeatures", "shaderInt64"),
+             feature("VkPhysicalDeviceVulkan13Features", "dynamicRendering"),
+@@ -1334,7 +1333,7 @@ fn every_missing_item_is_named_at_once() {
+     assert_eq!(
+         below.to_string(),
+         "the device is below the runtime's floor: it lacks VK_KHR_swapchain; \
+-         VK_EXT_robustness2; VK_EXT_calibrated_timestamps; VK_EXT_line_rasterization; VkPhysicalDeviceFeatures.shaderInt64; VkPhysicalDeviceVulkan13Features.dynamicRendering; \
++         VK_EXT_robustness2; VK_EXT_line_rasterization; VkPhysicalDeviceFeatures.shaderInt64; VkPhysicalDeviceVulkan13Features.dynamicRendering; \
+          maxColorAttachments 4, below 8; a queue family with graphics and compute; a memory \
+          type with VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | \
+          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT for buffers (the device offers buffers: type 0 \
+@@ -2158,6 +2157,11 @@ fn the_readme_states_the_floor() {
+                 .iter()
+                 .map(|name| (name, "device, where listed")),
+         )
++        .chain(
++            crate::floor::CALIBRATED_TIMESTAMPS_EXTENSIONS
++                .iter()
++                .map(|name| (name, "device, where calibrated")),
++        )
+         .chain(
+             ATTACHMENT_READ_EXTENSIONS
+                 .iter()
+@@ -2643,29 +2647,36 @@ fn a_device_with_no_cached_coherent_type_opens_where_the_floor_chooses_its_types
+     });
+ }
+ 
+-/// A device that does not calibrate the host clock's time domain with its own is below the floor,
+-/// named for the domain; one that calibrates neither is named for both, its own first.
++/// Calibrated timestamps are optional: a device without `VK_EXT_calibrated_timestamps` or without
++/// both `TIME_DOMAINS` still passes the floor with `calibrated_timestamps == false`; a device
++/// offering both enables the extension.
+ #[test]
+-fn a_device_that_does_not_calibrate_the_host_clock_is_below_the_floor() {
++fn calibrated_timestamps_are_optional() {
+     let mut device = at_the_floor();
++    let without_ext = decide(&device).unwrap_or_else(|below| panic!("{below}"));
++    assert!(!without_ext.calibrated_timestamps);
++    assert!(!without_ext
++        .extensions
++        .contains(&ash::ext::calibrated_timestamps::NAME));
++
++    device
++        .extensions
++        .push(ash::ext::calibrated_timestamps::NAME.to_owned());
++    let with_both = decide(&device).unwrap_or_else(|below| panic!("{below}"));
++    assert!(with_both.calibrated_timestamps);
++    assert!(with_both
++        .extensions
++        .contains(&ash::ext::calibrated_timestamps::NAME));
++
+     device.time_domains = vec![vk::TimeDomainKHR::DEVICE];
+-    let host = crate::floor::time_domain_name(crate::HOST_DOMAIN);
+-    let missing = only_missing(&device);
+-    assert_eq!(missing, Missing::TimeDomain(host));
+-    assert_eq!(
+-        missing.to_string(),
+-        format!("the calibrateable time domain {host}")
+-    );
++    let missing_host = decide(&device).unwrap_or_else(|below| panic!("{below}"));
++    assert!(!missing_host.calibrated_timestamps);
++    assert!(!missing_host
++        .extensions
++        .contains(&ash::ext::calibrated_timestamps::NAME));
++
+     device.time_domains.clear();
+-    let Err(below) = decide(&device) else {
+-        panic!("the device is above the floor");
+-    };
+-    assert_eq!(
+-        below.missing,
+-        [
+-            Missing::TimeDomain("VK_TIME_DOMAIN_DEVICE_EXT"),
+-            Missing::TimeDomain(host)
+-        ]
+-    );
++    let missing_both = decide(&device).unwrap_or_else(|below| panic!("{below}"));
++    assert!(!missing_both.calibrated_timestamps);
+     assert!(TIME_DOMAINS[1] == crate::HOST_DOMAIN);
+ }
 diff --git a/crates/metal2vulkan-runtime/src/tests/memory.rs b/crates/metal2vulkan-runtime/src/tests/memory.rs
 index d6945d81aca42b5bf05a4bca3d55ba9625e6efe9..463562a6ee7c7cd1eac198593ee87201d3203667 100644
 --- a/crates/metal2vulkan-runtime/src/tests/memory.rs
@@ -490,3 +1293,831 @@ index d6945d81aca42b5bf05a4bca3d55ba9625e6efe9..463562a6ee7c7cd1eac198593ee87201
  #[test]
  fn a_zero_fill_fills_whole_words_and_copies_the_bytes_outside_them() {
      let fill = |fill: Option<(u64, u64)>, copies: &[(u64, u64)]| Plan {
+diff --git a/crates/metal2vulkan-runtime/src/times.rs b/crates/metal2vulkan-runtime/src/times.rs
+index b2841d6d4ac3aaa08d4a1d5b0697ab89fc1b9d88..c8f621507c30a698970e42e0e6ed317eb9665401 100644
+--- a/crates/metal2vulkan-runtime/src/times.rs
++++ b/crates/metal2vulkan-runtime/src/times.rs
+@@ -178,16 +178,18 @@ pub(crate) struct Calibration {
+ }
+ 
+ impl Calibration {
+-    /// Reads the two clocks in one call, or None where the call fails.
++    /// Reads the two clocks in one call, or None where calibrated timestamps are not enabled or
++    /// the call fails.
+     pub(crate) fn read(core: &Core) -> Option<Calibration> {
++        let calibrated = core.calibrated.as_ref()?;
+         let infos = [
+             vk::CalibratedTimestampInfoKHR::default().time_domain(vk::TimeDomainKHR::DEVICE),
+             vk::CalibratedTimestampInfoKHR::default().time_domain(HOST_DOMAIN),
+         ];
+         // The call's own time, counted with it (`Metrics::calibrations`): two clock reads.
+         let began = host_time();
+-        // SAFETY: the device enables the extension (the floor's), and calibrates both domains.
+-        let read = unsafe { core.calibrated.get_calibrated_timestamps(&infos) };
++        // SAFETY: the device enables the extension and calibrates both domains.
++        let read = unsafe { calibrated.get_calibrated_timestamps(&infos) };
+         core.counters.calibrated(host_time().saturating_sub(began));
+         let (values, _) = read.ok()?;
+         let host = host_nanos(values[1])?;
+diff --git a/crates/metal2vulkan-validation/profiles/runtime-floor.json b/crates/metal2vulkan-validation/profiles/runtime-floor.json
+index 0fbcc07c063a70c43c4e64fd9a0e6a5a28fcd0bc..19d8250858adcc0767c076e9576f4fbdc698d9bb 100644
+--- a/crates/metal2vulkan-validation/profiles/runtime-floor.json
++++ b/crates/metal2vulkan-validation/profiles/runtime-floor.json
+@@ -1121,7 +1121,6 @@
+       "extensions": {
+         "VK_KHR_swapchain": 1,
+         "VK_EXT_robustness2": 1,
+-        "VK_EXT_calibrated_timestamps": 1,
+         "VK_EXT_line_rasterization": 1
+       },
+       "features": {
+diff --git a/crates/metal2vulkan/src/lower/fragment/color.rs b/crates/metal2vulkan/src/lower/fragment/color.rs
+index 5e8a7a5ad142192542c45982b8524ace3c4eb94f..38bbca208cb4a6c812ac05b51ebc0845ac753598 100644
+--- a/crates/metal2vulkan/src/lower/fragment/color.rs
++++ b/crates/metal2vulkan/src/lower/fragment/color.rs
+@@ -455,17 +455,12 @@ pub(super) fn value(
+     narrow::round(fb, c.form, x)
+ }
+ 
+-/// `texel` (a `vec4` of `f32`, color `color`'s decoded read) with its alpha the attachment's alpha
+-/// plane's: the second-plane array's element the consumer pushes for the color
+-/// (`PushField::FetchedPlane`, an `R8Unorm` image read with its byte in every lane), fetched at
+-/// level 0 of the calling fragment's own pixel, its byte's value rounded to `half` as the colour's
+-/// decode rounds (`narrow::round`). The element is uniform over the draw. A fetch, its lane's
+-/// narrowing (a conversion and its widening, where it is one) and a shuffle.
+-fn plane_alpha(
++/// Reads the alpha plane of `RGB10A8_2P_XR10` color `color` via its set-2 `FetchedPlane`
++/// element at the calling fragment's pixel, rounded to `half`, splatted across all four lanes.
++pub(super) fn fetch_plane_alpha(
+     cx: &mut EmitCx<'_>,
+     fb: &mut FunctionBuilder<'_>,
+     color: u32,
+-    texel: SValue,
+ ) -> BResult<SValue> {
+     let Some(planes) = cx.decl.families.texture.planes else {
+         return Err(cx.fail(format!(
+@@ -492,7 +487,23 @@ fn plane_alpha(
+         lanes: 4,
+     };
+     let byte = narrow::round(fb, half, byte)?;
+-    fb.vector_shuffle(texel, byte, &[0, 1, 2, 4])
++    fb.vector_shuffle(byte, byte, &[0, 0, 0, 0])
++}
++
++/// `texel` (a `vec4` of `f32`, color `color`'s decoded read) with its alpha the attachment's alpha
++/// plane's: the second-plane array's element the consumer pushes for the color
++/// (`PushField::FetchedPlane`, an `R8Unorm` image read with its byte in every lane), fetched at
++/// level 0 of the calling fragment's own pixel, its byte's value rounded to `half` as the colour's
++/// decode rounds (`narrow::round`). The element is uniform over the draw. A fetch, its lane's
++/// narrowing (a conversion and its widening, where it is one) and a shuffle.
++fn plane_alpha(
++    cx: &mut EmitCx<'_>,
++    fb: &mut FunctionBuilder<'_>,
++    color: u32,
++    texel: SValue,
++) -> BResult<SValue> {
++    let da = fetch_plane_alpha(cx, fb, color)?;
++    fb.vector_shuffle(texel, da, &[0, 1, 2, 4])
+ }
+ 
+ /// The texel of color `color`, as its element reads it: at the calling fragment's own texel, at
+diff --git a/crates/metal2vulkan/src/lower/fragment/mod.rs b/crates/metal2vulkan/src/lower/fragment/mod.rs
+index ef4c699d4d927c5fd86d7d0c1180601b786ffbc3..d7beb6831ed721980887fa41dbb5cb77a000a040 100644
+--- a/crates/metal2vulkan/src/lower/fragment/mod.rs
++++ b/crates/metal2vulkan/src/lower/fragment/mod.rs
+@@ -49,6 +49,15 @@ mod interpolate;
+ mod logic;
+ mod rog;
+ 
++/// Reads the alpha plane of `RGB10A8_2P_XR10` color `color` as a splatted `f32` vec4.
++pub(crate) fn fetch_plane_alpha(
++    cx: &mut EmitCx<'_>,
++    fb: &mut FunctionBuilder<'_>,
++    color: u32,
++) -> BResult<SValue> {
++    color::fetch_plane_alpha(cx, fb, color)
++}
++
+ pub(crate) use color::texture_decl;
+ 
+ use std::borrow::Cow;
+diff --git a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
+index 53a158722bc870a00f5f3822e748da7273d26cdf..984a063fd606e438d46863eab70161e70c9ce8e9 100644
+--- a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
++++ b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
+@@ -32,16 +32,20 @@
+ //! under an addition, `Fs v r + (1 + Fd) c` under a subtraction, and `v r + c` under a minimum or a
+ //! maximum, `Fs` and `Fd` Metal's factors' values from the clamped output; `BGR10_XR`'s alpha is 1.
+ 
++use crate::device::requirements::VkFeature;
+ use crate::error::{Error, Feature, FormatCause, Unsupported};
+ use crate::lower::arith::extended_range::{per_lane_f, write_codes};
+ use crate::lower::arith::{FloatFmt, Form};
++use crate::lower::emit::EmitCx;
+ use crate::lower::select::SelectCx;
+ use crate::metal::format::{extended_unorm_field, ExtendedRange};
+ use crate::metal::{BlendFactor, BlendOperation, PixelFormat};
+-use crate::pipeline::extended_blend::{covered, notes};
++use crate::pipeline::artifact::PrecisionNote;
++use crate::pipeline::extended_blend::{blend_reads_alpha_plane, covered, notes};
++use crate::pipeline::facts::RuntimeFact;
+ use crate::pipeline::lower_inputs::ExtendedUnormColor;
+ use crate::pipeline::stage_io::{IoNumeric, IoType};
+-use crate::pipeline::sym::Stage;
++use crate::pipeline::sym::{PushField, Stage};
+ use crate::spirv::builder::FunctionBuilder;
+ use crate::spirv::error::BResult;
+ use crate::spirv::ids::Value;
+@@ -76,14 +80,29 @@ pub(super) fn plan(
+         return Err(Unsupported::not_implemented(Feature::Format).into());
+     }
+     if let Some(b) = e.blend {
+-        if !covered(e.pixel_format, &b) {
++        let feedback_loop = cx
++            .profile
++            .fields()
++            .enabled
++            .features
++            .contains(&VkFeature::AttachmentFeedbackLoopLayout)
++            && !cx.inputs.arrayed_fetches.contains(&color);
++        if !covered(e.pixel_format, &b, feedback_loop) {
+             return Err(match e.plane {
+                 Some(_) => Unsupported::format_use(FormatCause::TwoPlaneBlend),
+                 None => Unsupported::not_implemented(Feature::Format),
+             }
+             .into());
+         }
+-        cx.precision.extend(notes(e.pixel_format, &b));
++        cx.precision.extend(notes(e.pixel_format, &b, feedback_loop));
++        if blend_reads_alpha_plane(e.pixel_format, &b) {
++            cx.families.fragment.plane_fetches.insert(color);
++            cx.families.fragment.fetch_coord = Some(super::frag_coord(cx));
++            cx.push.insert(PushField::FetchedPlane { color });
++            cx.facts.insert(RuntimeFact::FramebufferFetch { color });
++            cx.precision.insert(PrecisionNote::UnorderedFetchWithinDraw);
++            cx.precision.insert(PrecisionNote::ExtendedRangeFetch);
++        }
+     }
+     let sp = &mut cx.families.stage_io;
+     sp.interface.extended_unorm_colors.insert(color, e);
+@@ -96,9 +115,11 @@ pub(super) fn plan(
+ }
+ 
+ /// The four `float`s the function stores for output `x` (form `f`, `float` or `half` lanes) to
+-/// the attachment `e`, in its image's channels (the module docs).
++/// the attachment `e` at color index `color`, in its image's channels (the module docs).
+ pub(super) fn encode(
++    cx: &mut EmitCx<'_>,
+     fb: &mut FunctionBuilder<'_>,
++    color: u32,
+     e: ExtendedUnormColor,
+     f: Form,
+     x: Value,
+@@ -115,6 +136,11 @@ pub(super) fn encode(
+     let blended = e.blend.is_some_and(|b| !b.stores_source(e.pixel_format));
+     let fractions = match e.blend {
+         Some(b) if blended => {
++            let da = if blend_reads_alpha_plane(e.pixel_format, &b) {
++                Some(crate::lower::fragment::fetch_plane_alpha(cx, fb, color)?)
++            } else {
++                None
++            };
+             let color = corrected(
+                 fb,
+                 b.source_rgb,
+@@ -122,6 +148,7 @@ pub(super) fn encode(
+                 b.rgb_operation,
+                 false,
+                 v,
++                da,
+                 m,
+             )?;
+             let alpha = corrected(
+@@ -131,6 +158,7 @@ pub(super) fn encode(
+                 b.alpha_operation,
+                 true,
+                 v,
++                da,
+                 m,
+             )?;
+             fb.vector_shuffle(color, alpha, &[0, 1, 2, 7])?
+@@ -150,9 +178,18 @@ pub(super) fn encode(
+     if four {
+         return fb.vector_shuffle(fractions, fractions, &[2, 1, 0, 3]);
+     }
+-    // `RGB10A8_2P_XR10`'s color plane: its alpha bits zeros, or under Vulkan's blend the clamped
+-    // source alpha, which the blend's factors read and its alpha factors of zero store as zeros.
+-    if e.plane.is_some() {
++    // `RGB10A8_2P_XR10`'s color plane, and `BGR10_XR` when reading `SourceAlpha` from `.a`:
++    // put clamped source alpha in output 0's `.a` lane when `Read::Alpha` uses it.
++    let uses_alpha_lane = e.plane.is_some()
++        || (blended
++            && e.blend.is_some_and(|b| {
++                !matches!(b.rgb_operation, BlendOperation::Min | BlendOperation::Max)
++                    && matches!(
++                        b.destination_rgb,
++                        BlendFactor::SourceAlpha | BlendFactor::OneMinusSourceAlpha
++                    )
++            }));
++    if uses_alpha_lane {
+         return match blended {
+             true => fb.vector_shuffle(fractions, v, &[0, 1, 2, 7]),
+             false => {
+@@ -210,7 +247,7 @@ fn vec4(fb: &mut FunctionBuilder<'_>) -> BResult<crate::spirv::ids::TypeId> {
+ /// `X` of the term of Metal's source factor `src`, destination factor `dst` and operation `op`
+ /// for the `half` output `v` (a `vec4` of `f32`), each lane's, a term of the alpha where `alpha`
+ /// (whose source color factors read the source's alpha), at codes of maximum `m` (the module
+-/// docs).
++/// docs), with optional fetched destination alpha `da`.
+ fn corrected(
+     fb: &mut FunctionBuilder<'_>,
+     src: BlendFactor,
+@@ -218,6 +255,7 @@ fn corrected(
+     op: BlendOperation,
+     alpha: bool,
+     v: Value,
++    da: Option<Value>,
+     m: f64,
+ ) -> BResult<Value> {
+     let r = per_lane_f(fb, [(510.0 / m) as f32; 4])?;
+@@ -226,7 +264,7 @@ fn corrected(
+     let s = match op {
+         BlendOperation::Min | BlendOperation::Max => v,
+         _ => {
+-            let fs = factor(fb, src, alpha, v)?;
++            let fs = factor(fb, src, alpha, v, da)?;
+             fb.binary(BinOp::FMul, fs, v)?
+         }
+     };
+@@ -234,11 +272,11 @@ fn corrected(
+     let weight = match op {
+         BlendOperation::Min | BlendOperation::Max => one,
+         BlendOperation::Subtract => {
+-            let fd = factor(fb, dst, alpha, v)?;
++            let fd = factor(fb, dst, alpha, v, da)?;
+             fb.binary(BinOp::FAdd, one, fd)?
+         }
+         _ => {
+-            let fd = factor(fb, dst, alpha, v)?;
++            let fd = factor(fb, dst, alpha, v, da)?;
+             fb.binary(BinOp::FSub, one, fd)?
+         }
+     };
+@@ -248,9 +286,15 @@ fn corrected(
+ 
+ /// The value of Metal's factor `f` in each lane for the `half` output `v`, of a term of the
+ /// alpha where `alpha`: the factors `pipeline::extended_blend` covers, at a `BGR10_XR` attachment
+-/// whose destination alpha Metal reads as 1. A factor it does not cover is refused before
+-/// (`plan`), and reads 0 here.
+-fn factor(fb: &mut FunctionBuilder<'_>, f: BlendFactor, alpha: bool, v: Value) -> BResult<Value> {
++/// whose destination alpha Metal reads as 1 or `RGB10A8_2P_XR10` with fetched destination alpha
++/// `da`. A factor it does not cover is refused before (`plan`), and reads 0 here.
++fn factor(
++    fb: &mut FunctionBuilder<'_>,
++    f: BlendFactor,
++    alpha: bool,
++    v: Value,
++    da: Option<Value>,
++) -> BResult<Value> {
+     use BlendFactor as F;
+     let a = fb.vector_shuffle(v, v, &[3, 3, 3, 3])?;
+     let source = match alpha {
+@@ -260,14 +304,26 @@ fn factor(fb: &mut FunctionBuilder<'_>, f: BlendFactor, alpha: bool, v: Value) -
+     let one = per_lane_f(fb, [1.0; 4])?;
+     let zero = per_lane_f(fb, [0.0; 4])?;
+     Ok(match f {
+-        F::One | F::DestinationAlpha => one,
++        F::One => one,
++        F::DestinationAlpha => da.unwrap_or(one),
++        F::OneMinusDestinationAlpha => match da {
++            Some(d) => fb.binary(BinOp::FSub, one, d)?,
++            None => zero,
++        },
+         F::SourceColor => source,
+         F::OneMinusSourceColor => fb.binary(BinOp::FSub, one, source)?,
+         F::SourceAlpha => a,
+         F::OneMinusSourceAlpha => fb.binary(BinOp::FSub, one, a)?,
+-        // Metal's saturated source alpha is `min(a, 1 - 1)` in a color term, 1 in an alpha one.
++        // Metal's saturated source alpha is `min(a, 1 - da)` in a color term (`da = 1` for
++        // `BGR10_XR`), and `1` in an alpha term.
+         F::SourceAlphaSaturated if alpha => one,
+-        F::SourceAlphaSaturated => fb.glsl(GlslOp::FMin, &[a, zero])?,
++        F::SourceAlphaSaturated => match da {
++            Some(d) => {
++                let inv = fb.binary(BinOp::FSub, one, d)?;
++                fb.glsl(GlslOp::FMin, &[a, inv])?
++            }
++            None => fb.glsl(GlslOp::FMin, &[a, zero])?,
++        },
+         _ => zero,
+     })
+ }
+diff --git a/crates/metal2vulkan/src/lower/stage_io/mod.rs b/crates/metal2vulkan/src/lower/stage_io/mod.rs
+index 60005d6d89564f2b413c891ec3010422f256547b..b4eb52ad371cbf20afed27b27b4c33abf9e24df0 100644
+--- a/crates/metal2vulkan/src/lower/stage_io/mod.rs
++++ b/crates/metal2vulkan/src/lower/stage_io/mod.rs
+@@ -2429,7 +2429,9 @@ fn output_part(
+         ) {
+             (Some(w), _, _) => word_color::encode(fb, w, (o.link.form, part))?,
+             (None, Some(e), _) => extended_color::encode(fb, e, o.link.form, part)?,
+-            (None, None, Some(e)) => extended_unorm_color::encode(fb, e, o.link.form, part)?,
++            (None, None, Some(e)) => {
++                extended_unorm_color::encode(cx, fb, color, e, o.link.form, part)?
++            }
+             (None, None, None) => color_write::round(cx, fb, color, o.link.form, part)?,
+         },
+         None => part,
+diff --git a/crates/metal2vulkan/src/pipeline/extended_blend.rs b/crates/metal2vulkan/src/pipeline/extended_blend.rs
+index 422325999c73cb9b265c82d70b9346b59225380d..15aeef12a5bd96fc69f246500fbafe03221198d8 100644
+--- a/crates/metal2vulkan/src/pipeline/extended_blend.rs
++++ b/crates/metal2vulkan/src/pipeline/extended_blend.rs
+@@ -106,18 +106,37 @@ fn planes(pf: PixelFormat) -> bool {
+     crate::metal::format::second_plane(pf).is_some()
+ }
+ 
++/// Whether a source blend factor reads the destination's alpha.
++pub(crate) fn reads_dst_alpha(f: BlendFactor) -> bool {
++    matches!(
++        f,
++        BlendFactor::DestinationAlpha
++            | BlendFactor::OneMinusDestinationAlpha
++            | BlendFactor::SourceAlphaSaturated
++    )
++}
++
++/// Whether an `RGB10A8_2P_XR10` color blend's source factor reads the attachment's alpha plane.
++pub(crate) fn blend_reads_alpha_plane(pf: PixelFormat, b: &ExtendedUnormBlend) -> bool {
++    planes(pf) && !b.stores_source(pf) && weighs(b.rgb_operation) && reads_dst_alpha(b.source_rgb)
++}
++
+ /// The value of Metal's factor `f` in a term of the color (`alpha` false) or the alpha at an
+ /// attachment of `pf`, for the clamped source whose own channel in the term is `s` (a color
+-/// channel, or the alpha) and whose alpha is `a`: `None` for a factor the function does not fold
+-/// (the module docs). The emitted factors are this function's (`lower::stage_io::extended_unorm_color`).
++/// channel, or the alpha), alpha is `a`, and destination alpha is `da`: `None` for a factor the
++/// function does not fold (the module docs). The emitted factors are this function's
++/// (`lower::stage_io::extended_unorm_color`).
+ pub(crate) fn factor_value(
+     pf: PixelFormat,
+     f: BlendFactor,
+     alpha: bool,
+     s: f64,
+     a: f64,
++    da: f64,
++    feedback_loop: bool,
+ ) -> Option<f64> {
+     use BlendFactor as F;
++    let two_plane_loop = planes(pf) && feedback_loop;
+     Some(match f {
+         F::Zero => 0.0,
+         F::One => 1.0,
+@@ -133,6 +152,14 @@ pub(crate) fn factor_value(
+             true => 1.0,
+             false => a.min(0.0),
+         },
++        // `RGB10A8_2P_XR10`'s destination alpha comes from its alpha plane via `FetchedPlane`
++        // when the attachment feedback loop is active.
++        F::DestinationAlpha if two_plane_loop => da,
++        F::OneMinusDestinationAlpha if two_plane_loop => 1.0 - da,
++        F::SourceAlphaSaturated if two_plane_loop => match alpha {
++            true => 1.0,
++            false => a.min(1.0 - da),
++        },
+         F::DestinationAlpha
+         | F::OneMinusDestinationAlpha
+         | F::SourceAlphaSaturated
+@@ -152,8 +179,8 @@ pub(crate) fn factor_value(
+ 
+ /// Whether the function folds Metal's source factor `f` into its output, at an attachment of
+ /// `pf` (the module docs).
+-pub(crate) fn folds(pf: PixelFormat, f: BlendFactor) -> bool {
+-    factor_value(pf, f, false, 0.0, 0.0).is_some()
++pub(crate) fn folds(pf: PixelFormat, f: BlendFactor, feedback_loop: bool) -> bool {
++    factor_value(pf, f, false, 0.0, 0.0, 0.0, feedback_loop).is_some()
+ }
+ 
+ /// Where Vulkan reads Metal's destination factor `f` of the color (`alpha` false) or alpha
+@@ -161,16 +188,17 @@ pub(crate) fn folds(pf: PixelFormat, f: BlendFactor) -> bool {
+ fn read(pf: PixelFormat, f: BlendFactor, alpha: bool) -> Option<Read> {
+     use vk::BlendFactor as V;
+     use BlendFactor as F;
+-    // The color plane reads the source's alpha from the first output's alpha lane, and no
+-    // second output.
+-    if planes(pf) {
+-        return match f {
+-            F::Zero => Some(Read::Constant(V::ZERO)),
+-            F::One => Some(Read::Constant(V::ONE)),
+-            F::SourceAlpha => Some(Read::Alpha(false)),
+-            F::OneMinusSourceAlpha => Some(Read::Alpha(true)),
+-            _ => None,
+-        };
++    // Both `RGB10A8_2P_XR10`'s color plane and `BGR10_XR` read the source's alpha from the
++    // first output's alpha lane instead of emitting a second (dual-source) output.
++    if planes(pf) || !four(pf) {
++        match f {
++            F::Zero => return Some(Read::Constant(V::ZERO)),
++            F::One => return Some(Read::Constant(V::ONE)),
++            F::SourceAlpha => return Some(Read::Alpha(false)),
++            F::OneMinusSourceAlpha => return Some(Read::Alpha(true)),
++            _ if planes(pf) => return None,
++            _ => {}
++        }
+     }
+     Some(match f {
+         F::Zero => Read::Constant(V::ZERO),
+@@ -218,7 +246,11 @@ fn weighs(op: BlendOperation) -> bool {
+ /// Where Vulkan reads the destination factors of Metal's blend `b` at an attachment of `pf`,
+ /// the color term's and `BGRA10_XR`'s alpha term's (a term whose operation takes no factor reads
+ /// none: one), and Vulkan's operations; `None` where the blend is not covered (the module docs).
+-fn reads(pf: PixelFormat, b: &ExtendedUnormBlend) -> Option<([Read; 2], [vk::BlendOp; 2])> {
++fn reads(
++    pf: PixelFormat,
++    b: &ExtendedUnormBlend,
++    feedback_loop: bool,
++) -> Option<([Read; 2], [vk::BlendOp; 2])> {
+     let rgb_op = operation(b.rgb_operation)?;
+     // `BGR10_XR` stores no alpha: its alpha terms are not Metal's to blend.
+     let alpha_op = match four(pf) {
+@@ -234,7 +266,7 @@ fn reads(pf: PixelFormat, b: &ExtendedUnormBlend) -> Option<([Read; 2], [vk::Ble
+         if !weighs(op) {
+             continue;
+         }
+-        if !folds(pf, src) {
++        if !folds(pf, src, feedback_loop) {
+             return None;
+         }
+         out[i] = read(pf, dst, alpha)?;
+@@ -243,30 +275,32 @@ fn reads(pf: PixelFormat, b: &ExtendedUnormBlend) -> Option<([Read; 2], [vk::Ble
+ }
+ 
+ /// Whether link blends an attachment of `pf` under Metal's blend `b` (the module docs): its
+-/// factors and operations are covered. A blend a device lacks the features for is not told apart.
+-pub(crate) fn covered(pf: PixelFormat, b: &ExtendedUnormBlend) -> bool {
+-    reads(pf, b).is_some()
++/// factors and operations are covered. A blend a device lacks the features for is not told apart,
++/// except `RGB10A8_2P_XR10` destination-alpha source factors which require `feedback_loop`.
++pub(crate) fn covered(pf: PixelFormat, b: &ExtendedUnormBlend, feedback_loop: bool) -> bool {
++    reads(pf, b, feedback_loop).is_some()
+ }
+ 
+ /// The value of `X`, the source term the function writes ([`window_holds`]), of Metal's source
+ /// factor `src`, destination factor `dst` and operation `op` in a term of the color (`alpha`
+-/// false) or the alpha at an attachment of `pf`, for the clamped source `(s, a)` ([`factor_value`])
+-/// at codes of maximum `m`; and whether Vulkan's reading of `dst` is Metal's factor there (a factor
+-/// Vulkan reads from the second output, which it clamps to `[0, 1]`). `None` for a factor not
+-/// covered.
++/// false) or the alpha at an attachment of `pf`, for the clamped source `(s, a)` and destination
++/// alpha `da` ([`factor_value`]) at codes of maximum `m`; and whether Vulkan's reading of `dst` is
++/// Metal's factor there (a factor Vulkan reads from the second output, which it clamps to `[0, 1]`).
++/// `None` for a factor not covered.
+ fn term(
+     pf: PixelFormat,
+     (src, dst, op): (BlendFactor, BlendFactor, BlendOperation),
+     alpha: bool,
+-    (s, a): (f64, f64),
++    (s, a, da): (f64, f64, f64),
+     m: f64,
++    feedback_loop: bool,
+ ) -> Option<(f64, bool)> {
+     let (r, c) = (510.0 / m, 384.0 / m);
+     if !weighs(op) {
+         return Some((s * r + c, true));
+     }
+-    let fs = factor_value(pf, src, alpha, s, a)?;
+-    let fd = factor_value(pf, dst, alpha, s, a)?;
++    let fs = factor_value(pf, src, alpha, s, a, da, feedback_loop)?;
++    let fd = factor_value(pf, dst, alpha, s, a, da, feedback_loop)?;
+     let read = (0.0..=1.0).contains(&fd);
+     let weight = match op {
+         BlendOperation::Subtract => 1.0 + fd,
+@@ -280,8 +314,8 @@ fn term(
+ /// that range, and at the vertices of the products of the source with itself (0 and 0.5), the
+ /// corrected source term of the color, and of `BGRA10_XR`'s alpha, lies in `[0, 1]`, and Vulkan's
+ /// reading of each destination factor is Metal's. The term is at most quadratic in the source's
+-/// channel and affine in its alpha, so these points bound it.
+-pub(crate) fn window_holds(pf: PixelFormat, b: &ExtendedUnormBlend) -> bool {
++/// channel and affine in its alpha and destination alpha, so these points bound it.
++pub(crate) fn window_holds(pf: PixelFormat, b: &ExtendedUnormBlend, feedback_loop: bool) -> bool {
+     let m = match four(pf) {
+         true => 65535.0 / 64.0,
+         false => 1023.0,
+@@ -300,14 +334,21 @@ pub(crate) fn window_holds(pf: PixelFormat, b: &ExtendedUnormBlend) -> bool {
+         ));
+     }
+     terms.into_iter().all(|(factors, alpha, sources)| {
++        let das: &[f64] = if planes(pf) && feedback_loop && !alpha {
++            &[0.0, 1.0]
++        } else {
++            &[1.0]
++        };
+         sources.iter().all(|&s| {
+             let alphas = match alpha {
+                 true => vec![s],
+                 false => vec![0.0, 1.0],
+             };
+             alphas.into_iter().all(|a| {
+-                term(pf, factors, alpha, (s, a), m)
+-                    .is_some_and(|(x, read)| read && (-1e-9..=1.0 + 1e-9).contains(&x))
++                das.iter().all(|&da| {
++                    term(pf, factors, alpha, (s, a, da), m, feedback_loop)
++                        .is_some_and(|(x, read)| read && (-1e-9..=1.0 + 1e-9).contains(&x))
++                })
+             })
+         })
+     })
+@@ -317,13 +358,17 @@ pub(crate) fn window_holds(pf: PixelFormat, b: &ExtendedUnormBlend) -> bool {
+ /// its factors and operations alone (the module docs): none where it stores the source as it is,
+ /// `ExtendedRangeBlend` elsewhere, and `ExtendedRangeBlendWindow` beside it where
+ /// [`window_holds`] does not.
+-pub(crate) fn notes(pf: PixelFormat, b: &ExtendedUnormBlend) -> Vec<PrecisionNote> {
++pub(crate) fn notes(
++    pf: PixelFormat,
++    b: &ExtendedUnormBlend,
++    feedback_loop: bool,
++) -> Vec<PrecisionNote> {
+     // `RGB10A8_2P_XR10`'s alpha plane blends too, its byte rounded at every draw.
+     if b.stores_source(pf) && (!planes(pf) || b.stores_alpha()) {
+         return Vec::new();
+     }
+     let mut notes = vec![PrecisionNote::ExtendedRangeBlend];
+-    if !window_holds(pf, b) {
++    if !window_holds(pf, b, feedback_loop) {
+         notes.push(PrecisionNote::ExtendedRangeBlendWindow);
+     }
+     notes
+@@ -346,16 +391,24 @@ pub(crate) fn extended_blend(
+         return Ok(None);
+     };
+     let pf = a.pixel_format;
+-    let refused = || match planes(pf) {
+-        true => Error::from(Unsupported::format_use(FormatCause::TwoPlaneBlend)),
+-        false => Error::from(Unsupported::not_implemented(Feature::Format)),
++    let refused = || {
++        if planes(pf) {
++            Error::from(Unsupported::format_use(FormatCause::TwoPlaneBlend))
++        } else {
++            Error::from(Unsupported::not_implemented(Feature::Format))
++        }
+     };
+     // A factor of Metal's own second output, folded or read, is not covered.
+     if plain.reads_second_output() {
+         return Err(refused());
+     }
+     let b = ExtendedUnormBlend::of(a);
+-    let (reads, [rgb_op, alpha_op]) = reads(pf, &b).ok_or_else(refused)?;
++    let feedback_loop = p
++        .fields()
++        .enabled
++        .features
++        .contains(&VkFeature::AttachmentFeedbackLoopLayout);
++    let (reads, [rgb_op, alpha_op]) = reads(pf, &b, feedback_loop).ok_or_else(refused)?;
+     let synthesized = reads.iter().any(|r| matches!(r, Read::Synthesized(..)));
+     let factor = |r: Read| match r {
+         Read::Constant(v) => v,
+@@ -367,20 +420,22 @@ pub(crate) fn extended_blend(
+         Read::Alpha(true) => V::ONE_MINUS_SRC_ALPHA,
+     };
+     // The color plane's two alpha bits blend to zeros, as Metal writes them, whatever the first
+-    // output's alpha lane holds.
+-    let src_alpha = match planes(pf) {
+-        true => V::ZERO,
+-        false => V::ONE,
++    // output's alpha lane holds. For `BGR10_XR` when output 0's `.a` carries `src_alpha` for
++    // `Read::Alpha`, preserve dst's existing alpha (`ZERO * src + ONE * dst`) instead of writing
++    // `src_alpha` into the unused alpha bits.
++    let uses_alpha_lane = matches!(reads[0], Read::Alpha(_));
++    let (src_alpha, dst_alpha) = match (planes(pf), four(pf), uses_alpha_lane) {
++        (true, _, _) => (V::ZERO, V::ZERO),
++        (false, true, _) => (V::ONE, factor(reads[1])),
++        (false, false, true) => (V::ZERO, V::ONE),
++        (false, false, false) => (V::ONE, V::ZERO),
+     };
+     let state = BlendState {
+         src_color: V::ONE,
+         dst_color: factor(reads[0]),
+         color_op: rgb_op,
+         src_alpha,
+-        dst_alpha: match four(pf) {
+-            true => factor(reads[1]),
+-            false => V::ZERO,
+-        },
++        dst_alpha,
+         alpha_op,
+     };
+     if state.reads_second_output() && !p.fields().fragment.dual_src_blend {
+diff --git a/crates/metal2vulkan/src/pipeline/extended_blend/tests.rs b/crates/metal2vulkan/src/pipeline/extended_blend/tests.rs
+index 451c00c5c27651fa85a4c6020b3c8a63e1a61c95..39f76c58cc75eb090ce0cc4670edfb5d12be2b13 100644
+--- a/crates/metal2vulkan/src/pipeline/extended_blend/tests.rs
++++ b/crates/metal2vulkan/src/pipeline/extended_blend/tests.rs
+@@ -118,18 +118,18 @@ fn every_factor_pair_and_operation_is_classified_at_the_corners() {
+                 for &op in &operations {
+                     let b = blend(src, dst, op);
+                     let what = format!("{pf:?} {src:?} {dst:?} {op:?}");
+-                    if !covered(pf, &b) {
++                    if !covered(pf, &b, false) {
+                         let refused = op == BlendOperation::ReverseSubtract
+                             || (op != BlendOperation::Min
+                                 && op != BlendOperation::Max
+-                                && (!folds(pf, src) || read(pf, dst, false).is_none()));
++                                && (!folds(pf, src, false) || read(pf, dst, false).is_none()));
+                         assert!(refused, "{what}: uncovered");
+                         counted[0] += 1;
+                         continue;
+                     }
+                     let dense = dense_holds(pf, &b).unwrap_or_else(|| panic!("{what}: modelled"));
+-                    assert_eq!(window_holds(pf, &b), dense, "{what}");
+-                    let n = notes(pf, &b);
++                    assert_eq!(window_holds(pf, &b, false), dense, "{what}");
++                    let n = notes(pf, &b, false);
+                     match (b.stores_source(pf), dense) {
+                         (true, _) => {
+                             assert!(n.is_empty(), "{what}: {n:?}");
+@@ -191,17 +191,17 @@ fn the_named_blends_hold_the_window_or_not() {
+             ),
+             ("modulate", blend(F::Zero, F::SourceColor, O::Add), false),
+         ] {
+-            assert!(covered(pf, &b), "{pf:?} {name}");
+-            assert_eq!(window_holds(pf, &b), holds, "{pf:?} {name}");
++            assert!(covered(pf, &b, false), "{pf:?} {name}");
++            assert_eq!(window_holds(pf, &b, false), holds, "{pf:?} {name}");
+             assert_eq!(
+-                notes(pf, &b).contains(&PrecisionNote::ExtendedRangeBlendWindow),
++                notes(pf, &b, false).contains(&PrecisionNote::ExtendedRangeBlendWindow),
+                 !holds,
+                 "{pf:?} {name}"
+             );
+         }
+         let identity = blend(F::One, F::Zero, O::Add);
+         assert!(identity.stores_source(pf), "{pf:?}");
+-        assert!(notes(pf, &identity).is_empty(), "{pf:?}");
++        assert!(notes(pf, &identity, false).is_empty(), "{pf:?}");
+     }
+ }
+ 
+@@ -236,7 +236,7 @@ fn two_plane_blends_split_between_the_planes() {
+         matches!(e, Error::Unsupported(u)
+             if u.cause == Some(Cause::Format(FormatCause::TwoPlaneBlend)))
+     };
+-    // The color plane.
++    // The color plane (with feedback loop enabled on `lavapipe`).
+     for (name, factors, dst) in [
+         (
+             "source-over",
+@@ -250,6 +250,17 @@ fn two_plane_blends_split_between_the_planes() {
+         ),
+         ("destination-in", [F::Zero, F::SourceAlpha], V::SRC_ALPHA),
+         ("plus", [F::One, F::One], V::ONE),
++        (
++            "destination-over",
++            [F::OneMinusDestinationAlpha, F::One],
++            V::ONE,
++        ),
++        (
++            "source-atop",
++            [F::DestinationAlpha, F::OneMinusSourceAlpha],
++            V::ONE_MINUS_SRC_ALPHA,
++        ),
++        ("saturated", [F::SourceAlphaSaturated, F::One], V::ONE),
+     ] {
+         let c = two_plane(factors[0], factors[1], O::Add);
+         let b = extended_blend(&c, &p)
+@@ -268,6 +279,24 @@ fn two_plane_blends_split_between_the_planes() {
+         assert!(!b.state.reads_second_output(), "{name}");
+         assert_eq!(b.lanes, None, "{name}");
+     }
++    for (name, c) in [
++        ("modulate", two_plane(F::Zero, F::SourceColor, O::Add)),
++        ("multiply", two_plane(F::DestinationColor, F::Zero, O::Add)),
++        ("constant", two_plane(F::BlendColor, F::One, O::Add)),
++        ("second", two_plane(F::One, F::OneMinusSource1Alpha, O::Add)),
++        ("reverse", two_plane(F::One, F::One, O::ReverseSubtract)),
++    ] {
++        let e = extended_blend(&c, &p).expect_err(name);
++        assert!(two_plane_refusal(&e), "{name}: {e}");
++    }
++    // Without the attachment feedback loop, destination-alpha source factors are refused.
++    let mut no_loop = p.clone();
++    no_loop.edit(|fields| {
++        fields
++            .enabled
++            .features
++            .remove(&VkFeature::AttachmentFeedbackLoopLayout);
++    });
+     for (name, c) in [
+         (
+             "destination-over",
+@@ -277,17 +306,12 @@ fn two_plane_blends_split_between_the_planes() {
+             "source-atop",
+             two_plane(F::DestinationAlpha, F::OneMinusSourceAlpha, O::Add),
+         ),
+-        ("modulate", two_plane(F::Zero, F::SourceColor, O::Add)),
+         (
+             "saturated",
+             two_plane(F::SourceAlphaSaturated, F::One, O::Add),
+         ),
+-        ("multiply", two_plane(F::DestinationColor, F::Zero, O::Add)),
+-        ("constant", two_plane(F::BlendColor, F::One, O::Add)),
+-        ("second", two_plane(F::One, F::OneMinusSource1Alpha, O::Add)),
+-        ("reverse", two_plane(F::One, F::One, O::ReverseSubtract)),
+     ] {
+-        let e = extended_blend(&c, &p).expect_err(name);
++        let e = extended_blend(&c, &no_loop).expect_err(name);
+         assert!(two_plane_refusal(&e), "{name}: {e}");
+     }
+     // The alpha plane.
+diff --git a/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs b/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
+index 4c1e9c880e12050a928afc9fb161f93a69aebfbc..6cf4f8231d43db2d6ba3908b38f06ff73924f076 100644
+--- a/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
++++ b/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
+@@ -329,8 +329,13 @@ fn fragment_outputs_to_unorm_targets_write_codes() {
+                     c.source_alpha_blend_factor = factors[0];
+                     c.destination_alpha_blend_factor = factors[1];
+                     let inputs = fragment_inputs(&r, &p);
++                    let feedback_loop = p
++                        .fields()
++                        .enabled
++                        .features
++                        .contains(&crate::device::requirements::VkFeature::AttachmentFeedbackLoopLayout);
+                     let compiled = compile_with(&bc, entry, &p, &inputs);
+-                    if (four || planes) && name == "destination-over" {
++                    if (four || (planes && !feedback_loop)) && name == "destination-over" {
+                         let e = compiled.expect_err("refused");
+                         assert!(is_format_refusal(&e), "{what}: {e:?}");
+                         if planes {
+@@ -352,6 +357,19 @@ fn fragment_outputs_to_unorm_targets_write_codes() {
+                         )]),
+                         "{what}"
+                     );
++                    if planes && name == "destination-over" {
++                        assert!(
++                            f.interface.push.fields.iter().any(|field| {
++                                field.field == crate::pipeline::sym::PushField::FetchedPlane { color: 0 }
++                            }),
++                            "{what}: missing FetchedPlane"
++                        );
++                        assert!(
++                            f.precision
++                                .contains(&crate::pipeline::artifact::PrecisionNote::UnorderedFetchWithinDraw),
++                            "{what}: missing UnorderedFetchWithinDraw"
++                        );
++                    }
+                     let l = link(&[&v, &f], &render(&r), &p)
+                         .unwrap_or_else(|e| panic!("{what}: link: {e}"));
+                     let states = &l.graphics.as_ref().expect("graphics").color_attachments;
+@@ -364,7 +382,8 @@ fn fragment_outputs_to_unorm_targets_write_codes() {
+                             Some([2, 1, 0, 3].map(FactorLane::Output)),
+                         ),
+                         // The color plane reads the source alpha from the first output's alpha
+-                        // lane, its alpha bits blended to zeros.
++                        // lane (or `ONE` for destination-over), its alpha bits blended to zeros.
++                        (false, true, "destination-over") => (V::ONE, None),
+                         (false, true, _) => (V::ONE_MINUS_SRC_ALPHA, None),
+                         (false, false, "over") => (
+                             V::ONE_MINUS_SRC1_ALPHA,
+@@ -379,9 +398,14 @@ fn fragment_outputs_to_unorm_targets_write_codes() {
+                         assert_eq!(plane.format, vk::Format::R8_UNORM, "{what}");
+                         assert_eq!(plane.write_mask, C::R, "{what}");
+                         let pb = plane.blend.expect("the alpha plane's blend");
++                        let want_alpha = if name == "destination-over" {
++                            (V::ONE_MINUS_DST_COLOR, V::ONE, vk::BlendOp::ADD)
++                        } else {
++                            (V::ONE, V::ONE_MINUS_SRC_COLOR, vk::BlendOp::ADD)
++                        };
+                         assert_eq!(
+                             (pb.src_color, pb.dst_color, pb.color_op),
+-                            (V::ONE, V::ONE_MINUS_SRC_COLOR, vk::BlendOp::ADD),
++                            want_alpha,
+                             "{what}"
+                         );
+                     }
+@@ -871,10 +895,27 @@ fn two_plane_targets_render_their_alpha_planes_past_the_last_attachment() {
+             ),
+             other => panic!("{stem}: a plane past the attachments: {other:?}"),
+         }
+-        // Destination-over reads the destination alpha, which the alpha plane holds.
++        // Destination-over reads the destination alpha, which the alpha plane holds: supported via
++        // `FetchedPlane` when `AttachmentFeedbackLoopLayout` is enabled, refused otherwise.
+         let mut under = r.clone();
+         under.color_attachments[0] = Some(blended([F::OneMinusDestinationAlpha, F::One]));
+-        let e = compile_with(&groups, "cg_five", &p, &inputs(&under, &p)).expect_err(stem);
+-        assert!(is_cause(&e, FormatCause::TwoPlaneBlend), "{stem}: {e}");
++        let compiled = compile_with(&groups, "cg_five", &p, &inputs(&under, &p));
++        let feedback_loop = p
++            .fields()
++            .enabled
++            .features
++            .contains(&crate::device::requirements::VkFeature::AttachmentFeedbackLoopLayout);
++        if feedback_loop {
++            let f = compiled.unwrap_or_else(|e| panic!("{stem}: {e}"));
++            assert!(
++                f.interface.push.fields.iter().any(|field| {
++                    field.field == crate::pipeline::sym::PushField::FetchedPlane { color: 0 }
++                }),
++                "{stem}: missing FetchedPlane"
++            );
++        } else {
++            let e = compiled.expect_err(stem);
++            assert!(is_cause(&e, FormatCause::TwoPlaneBlend), "{stem}: {e}");
++        }
+     }
+ }

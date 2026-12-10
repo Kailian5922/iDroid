@@ -60,6 +60,7 @@
 #include <unwind.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -68,6 +69,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "reims_graphics_wire.h"
@@ -655,6 +657,48 @@ class Host {
     bool done;
     uint32_t sent_type = 0;  // the message's, for the dump
   };
+
+  using SizeDescKey = std::array<uint8_t, sizeof(RgfxTextureDescriptor)>;
+  struct SizeDescHash {
+    size_t operator()(const SizeDescKey& k) const {
+      uint64_t h = 1469598103934665603ull;
+      for (uint8_t b : k) {
+        h ^= b;
+        h *= 1099511628211ull;
+      }
+      return static_cast<size_t>(h);
+    }
+  };
+  static constexpr size_t kSizeCacheGenMax = 8192;
+
+  bool lookup_size_cache(const SizeDescKey& key, RgfxSizeAndAlign* out_val) {
+    std::lock_guard<std::mutex> hold(size_cache_lock_);
+    auto it = size_cache_cur_.find(key);
+    if (it != size_cache_cur_.end()) {
+      *out_val = it->second;
+      return true;
+    }
+    auto pit = size_cache_prev_.find(key);
+    if (pit == size_cache_prev_.end()) return false;
+    *out_val = pit->second;
+    size_cache_prev_.erase(pit);
+    if (size_cache_cur_.size() >= kSizeCacheGenMax) {
+      size_cache_prev_ = std::move(size_cache_cur_);
+      size_cache_cur_.clear();
+    }
+    size_cache_cur_.emplace(key, *out_val);
+    return true;
+  }
+
+  void store_size_cache(const SizeDescKey& key, const RgfxSizeAndAlign& val) {
+    std::lock_guard<std::mutex> hold(size_cache_lock_);
+    if (size_cache_cur_.count(key)) return;
+    if (size_cache_cur_.size() >= kSizeCacheGenMax) {
+      size_cache_prev_ = std::move(size_cache_cur_);
+      size_cache_cur_.clear();
+    }
+    size_cache_cur_.emplace(key, val);
+  }
 
   // ---- the device --------------------------------------------------------------------------
 
@@ -1376,6 +1420,19 @@ class Host {
           for (int i = 0; i < span_count; i++)
             if (!in_blocks(c, spans[i].offset, spans[i].length)) return kIOReturnBadArgument;
         }
+        if (type == RGFX_CMD_HEAP_TEXTURE_SIZE_AND_ALIGN && size == sizeof(RgfxHeapTextureSizeAndAlign)) {
+          SizeDescKey key;
+          memcpy(key.data(), struct_in + offsetof(RgfxHeapTextureSizeAndAlign, desc), key.size());
+          RgfxSizeAndAlign cached = {};
+          if (lookup_size_cache(key, &cached)) {
+            cached.header.seqno = 0;
+            const auto* raw = reinterpret_cast<const uint8_t*>(&cached);
+            const size_t n = std::min<size_t>({sizeof(cached), rq.struct_out_max, kLifecycleReplyMax});
+            out[0] = 0;
+            struct_out.assign(raw, raw + n);
+            return kIOReturnSuccess;
+          }
+        }
         // The answers the client waits for (the kext's submitMethod).
         uint32_t reply_type = 0;
         if (rgfxSubmitIsPipelineCreate(type))
@@ -1420,6 +1477,17 @@ class Host {
           post(bytes_of(destroy));
         }
         if (r != kIOReturnSuccess) return r;
+        if (type == RGFX_CMD_HEAP_TEXTURE_SIZE_AND_ALIGN && size == sizeof(RgfxHeapTextureSizeAndAlign) &&
+            reply.size() >= sizeof(RgfxSizeAndAlign)) {
+          RgfxSizeAndAlign ans = {};
+          memcpy(&ans, reply.data(), sizeof(ans));
+          if (ans.header.type == RGFX_EVT_SIZE_AND_ALIGN && ans.status == RGFX_STATUS_OK) {
+            ans.header.seqno = 0;
+            SizeDescKey key;
+            memcpy(key.data(), struct_in + offsetof(RgfxHeapTextureSizeAndAlign, desc), key.size());
+            store_size_cache(key, ans);
+          }
+        }
         out[0] = seqno;
         const size_t n = std::min<size_t>({reply.size(), rq.struct_out_max, kLifecycleReplyMax});
         struct_out.assign(reply.begin(), reply.begin() + static_cast<ptrdiff_t>(n));
@@ -2669,11 +2737,36 @@ class Host {
   uint32_t refused_surface_ = 0;
   uint32_t shown_surface_ = 0;  // the last asked for, 0 for none
   uint32_t presents_refused_ = 0;
+
+  std::mutex size_cache_lock_;
+  std::unordered_map<SizeDescKey, RgfxSizeAndAlign, SizeDescHash> size_cache_cur_, size_cache_prev_;
 };
 
 }  // namespace
 
+// SIGTERM (Android's Process.destroy, a script's kill) ends the host after a quiesce, so the
+// library's caches are written once more (the pipeline cache keeps what this run compiled: a
+// driver whose compiles are slow, PowerVR's, otherwise compiles them again at every boot). A
+// thread of its own waits for the signal, blocked everywhere else before any thread starts:
+// the quiesce is not a call for a signal handler.
+static void exit_on_sigterm() {
+  sigset_t set;
+  sigemptyset(&set);
+  sigaddset(&set, SIGTERM);
+  pthread_sigmask(SIG_BLOCK, &set, nullptr);
+  std::thread([set] {
+    int sig = 0;
+    while (sigwait(&set, &sig) != 0 || sig != SIGTERM) {
+    }
+    fprintf(stderr, "gpu-host: SIGTERM: quiescing, then exiting\n");
+    bool clean = rvg_quiesce_for_exit(5000);
+    fprintf(stderr, "gpu-host: quiesced (%s)\n", clean ? "clean" : "not clean");
+    _exit(0);
+  }).detach();
+}
+
 int main(int argc, char** argv) {
+  exit_on_sigterm();
   int arg = 1;
   const char* relay = nullptr;
   uint32_t mode_width = 1170, mode_height = 2532;

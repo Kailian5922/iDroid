@@ -14,17 +14,19 @@
 # IDROID_GPU_SRC names another directory than work/src.
 set -eu
 . "$(dirname "$0")/../gpu/env.sh"
-SOURCES="reims-vgpu https://github.com/steelbrain/reims-vgpu abc5591f05303feed659d4236edfdef15c03aec7
-metal2vulkan https://github.com/steelbrain/metal2vulkan ea3ae5c095719234b213ec521b67e16b5dffc6d5"
+SOURCES="reims-vgpu reims-vgpu https://github.com/steelbrain/reims-vgpu abc5591f05303feed659d4236edfdef15c03aec7
+metal2vulkan metal2vulkan https://github.com/steelbrain/metal2vulkan ea3ae5c095719234b213ec521b67e16b5dffc6d5
+libadrenotools libadrenotools https://github.com/bylaws/libadrenotools 8fae8ce254dfc1344527e05301e43f37dea2df80
+liblinkernsbypass libadrenotools/lib/linkernsbypass https://github.com/bylaws/liblinkernsbypass aa3975893d83ef1bc84c321ec60c65fbf1287887"
 status=0
-while read -r name url rev; do
-    dir=$GPU_SRC/$name
+while read -r name rel url rev; do
+    dir=$GPU_SRC/$rel
     patch=$REPO/gpu/patches/$name.patch
     if [ "${1:-}" = save ]; then
         # New files count once git knows of them (intent to add). Whole object names, so
         # the patch reads the same from any clone.
         git -C "$dir" add -N .
-        git -C "$dir" diff --full-index > "$patch"
+        git -C "$dir" diff --ignore-submodules=all --full-index > "$patch"
         echo "$name: $(grep -c '^diff --git' "$patch") files' changes saved to gpu/patches/$name.patch"
         continue
     fi
@@ -34,14 +36,16 @@ while read -r name url rev; do
         git -C "$dir" remote add origin "$url"
         git -C "$dir" fetch -q --depth 1 origin "$rev"
         git -C "$dir" checkout -q --detach FETCH_HEAD
-        git -C "$dir" apply --intent-to-add --whitespace=nowarn "$patch"
+        if [ -s "$patch" ]; then
+            git -C "$dir" apply --intent-to-add --whitespace=nowarn "$patch"
+        fi
         echo "$name: $rev with gpu/patches/$name.patch, in $dir"
         continue
     fi
     if [ "$(git -C "$dir" rev-parse HEAD)" != "$rev" ]; then
         echo "$name: $dir is at $(git -C "$dir" rev-parse --short HEAD), the patch is against ${rev:0:7}"
         status=1
-    elif git -C "$dir" diff --full-index | cmp -s - "$patch"; then
+    elif git -C "$dir" diff --ignore-submodules=all --full-index | cmp -s - "$patch"; then
         echo "$name: matches gpu/patches/$name.patch"
     else
         echo "$name: $dir differs from gpu/patches/$name.patch (gpu-sources.sh save writes its changes there)"

@@ -33,7 +33,9 @@ final class Gpu {
     /** The host's socket, in the abstract namespace: this app's processes alone may connect. */
     private static final String SOCKET = "@dev.idroid.panel.gpu";
     private static final String BUNDLE = "assets/gpu/reims-graphics.bundle/";
-    static final String[] PROGRAMS = {"libgpuhost.so", "libreims_vgpu_compile.so", "libidroidrelay.so"};
+    /** The GPU's host, as the package carries it. */
+    static final String HOST = "libgpuhost.so";
+    static final String[] PROGRAMS = {HOST, "libreims_vgpu_compile.so", "libidroidrelay.so"};
 
     private Gpu() { }
 
@@ -44,13 +46,12 @@ final class Gpu {
      */
     static List<String> start(Context c, File home) {
         String libs = c.getApplicationInfo().nativeLibraryDir;
-        File host = new File(libs, "libgpuhost.so");
+        File host = new File(libs, HOST);
         if (!host.exists() || new File(home, "no-gpu").exists()) return Collections.emptyList();
         File dir = new File(home, "gpu"), log = new File(home, "gpu-host.log");
         new File(dir, "tmp").mkdirs();
         try {
             installBundle(c, new File(home, "root/System/Library/Extensions/reims-graphics.bundle"));
-            log.delete();
             // The frames go to this app's window through the relay the package carries for a
             // host of another user (the development boot's): for this one it only connects.
             // For debugging, a file gpu-host.args beside the root, one argument a line: the
@@ -60,23 +61,32 @@ final class Gpu {
             List<String> flags = Kernel.lines(new File(home, "gpu-host.args"));
             if (flags.isEmpty()) cmd.add("-v"); else cmd.addAll(flags);
             Collections.addAll(cmd, "--display", libs + "/libidroidrelay.so", SOCKET);
-            ProcessBuilder b = new ProcessBuilder(cmd)
-                    .directory(dir)
-                    .redirectErrorStream(true)
-                    .redirectOutput(log);
-            // The library keeps its caches (compiled pipelines) under HOME.
-            b.environment().put("HOME", dir.getPath());
-            b.environment().put("TMPDIR", new File(dir, "tmp").getPath());
-            Process p = b.start();
-            // It listens once it has its device: a moment where there is one.
-            for (int i = 0; i < 150 && p.isAlive(); i++) {
-                if (says(log, "listening on")) {
-                    Log.i(TAG, "the GPU's host is up");
-                    return options(c);
+            List<GpuDriver.Selection> plan = GpuDriver.plan(c);
+            for (GpuDriver.Selection sel : plan) {
+                log.delete();
+                ProcessBuilder b = new ProcessBuilder(cmd)
+                        .directory(dir)
+                        .redirectErrorStream(true)
+                        .redirectOutput(log);
+                // The library keeps its caches (compiled pipelines) under HOME.
+                b.environment().put("HOME", dir.getPath());
+                b.environment().put("TMPDIR", new File(dir, "tmp").getPath());
+                GpuDriver.applyEnv(c, dir, b.environment(), sel);
+                Log.i(TAG, "starting GPU host with driver: " + sel.label);
+                Process p = b.start();
+                // It listens once it has its device: a moment where there is one.
+                for (int i = 0; i < 150 && p.isAlive(); i++) {
+                    if (says(log, "listening on")) {
+                        GpuDriver.recordResult(c, sel, log, true);
+                        Log.i(TAG, "the GPU's host is up (" + sel.label + ")");
+                        return options(c);
+                    }
+                    Thread.sleep(100);
                 }
-                Thread.sleep(100);
+                stopProcess(p);
+                GpuDriver.recordResult(c, sel, log, false);
+                Log.w(TAG, "GPU host failed with " + sel.label + " (files/gpu-host.log)");
             }
-            p.destroy();
             Log.w(TAG, "the GPU's host did not start (files/gpu-host.log): drawing on the CPU");
         } catch (IOException | InterruptedException e) {
             Log.w(TAG, "no GPU's host: drawing on the CPU", e);
@@ -92,31 +102,50 @@ final class Gpu {
      * has taken the device. A few seconds; not on the main thread.
      */
     static Probe probe(Context c) {
-        File host = new File(c.getApplicationInfo().nativeLibraryDir, "libgpuhost.so");
+        File host = new File(c.getApplicationInfo().nativeLibraryDir, HOST);
         if (!host.exists()) return Probe.NO_HOST;
         File dir = new File(Kernel.home(c), "gpu"), log = new File(Kernel.home(c), "gpu-probe.log");
         new File(dir, "tmp").mkdirs();
-        log.delete();
-        Process p = null;
-        try {
-            ProcessBuilder b = new ProcessBuilder(host.getPath(), "-v", SOCKET + "-probe")
-                    .directory(dir)
-                    .redirectErrorStream(true)
-                    .redirectOutput(log);
-            b.environment().put("HOME", dir.getPath());
-            b.environment().put("TMPDIR", new File(dir, "tmp").getPath());
-            p = b.start();
-            for (int i = 0; i < 150 && p.isAlive(); i++) {
-                if (says(log, "listening on")) return Probe.YES;
-                Thread.sleep(100);
+        List<GpuDriver.Selection> plan = GpuDriver.plan(c);
+        for (GpuDriver.Selection sel : plan) {
+            log.delete();
+            Process p = null;
+            try {
+                ProcessBuilder b = new ProcessBuilder(host.getPath(), "-v", SOCKET + "-probe")
+                        .directory(dir)
+                        .redirectErrorStream(true)
+                        .redirectOutput(log);
+                b.environment().put("HOME", dir.getPath());
+                b.environment().put("TMPDIR", new File(dir, "tmp").getPath());
+                GpuDriver.applyEnv(c, dir, b.environment(), sel);
+                p = b.start();
+                for (int i = 0; i < 150 && p.isAlive(); i++) {
+                    if (says(log, "listening on")) {
+                        GpuDriver.recordResult(c, sel, log, true);
+                        return Probe.YES;
+                    }
+                    Thread.sleep(100);
+                }
+                boolean ok = says(log, "listening on");
+                GpuDriver.recordResult(c, sel, log, ok);
+                if (ok) return Probe.YES;
+                Log.w(TAG, "GPU probe refused with " + sel.label + " (files/gpu-probe.log)");
+            } catch (IOException | InterruptedException e) {
+                Log.w(TAG, "the GPU's host did not start (" + sel.label + ")", e);
+            } finally {
+                if (p != null) stopProcess(p);
             }
-            Log.w(TAG, "the GPU's host did not start (files/gpu-probe.log)");
-            return says(log, "listening on") ? Probe.YES : Probe.REFUSED;
-        } catch (IOException | InterruptedException e) {
-            Log.w(TAG, "the GPU's host did not start", e);
-            return Probe.REFUSED;
-        } finally {
-            if (p != null) p.destroy();
+        }
+        return Probe.REFUSED;
+    }
+
+    private static void stopProcess(Process p) {
+        p.destroy();
+        try {
+            if (!p.waitFor(2, java.util.concurrent.TimeUnit.SECONDS)) p.destroyForcibly();
+        } catch (InterruptedException e) {
+            p.destroyForcibly();
+            Thread.currentThread().interrupt();
         }
     }
 
@@ -127,7 +156,8 @@ final class Gpu {
                 "--guest-env", "CA_DISABLE_PRECOMPILED_PIPELINES=1",
                 "--guest-env", "CA_DISABLE_COMPRESSED_CG_IMAGES=1",
                 "--guest-env", "RB_DISABLE_GPU=1",
-                "--guest-env", "CA_DISABLE_COMPUTE_BLUR=1");
+                "--guest-env", "CA_DISABLE_COMPUTE_BLUR=1",
+                "--guest-env", "CA_DISABLE_BACKDROP_COMPUTE=1");
         // iOS draws as often as this screen refreshes at its fastest.
         float fastest = 0;
         Display d = c.getSystemService(DisplayManager.class).getDisplay(Display.DEFAULT_DISPLAY);

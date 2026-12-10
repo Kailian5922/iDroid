@@ -34,8 +34,13 @@ from Apple's servers onto the device. Website: [idroid.run](https://idroid.run/)
 
 ## Requirements
 
-- An arm64 Android device with Armv8.3 (LSE, RCpc, JSCVT, PAuth), Linux 5.13 or later,
-  8 GB of memory and 50 GB of free storage. The emulator works too, drawing on the CPU.
+- An arm64 Android device with LSE atomics, Linux 5.13 or later (5.10 where the processor
+  has no pointer authentication: 5.13 is for turning its keys off), 8 GB of memory and
+  50 GB of free storage. RCpc, JSCVT and pointer authentication (Armv8.3) are not required:
+  the shared cache's authenticated branches and loads are rewritten to plain ones when it
+  is prepared (and LDAPR to LDAR where the processor has no RCpc), and where the processor
+  lacks them, ikernel does what is left of them in software when they trap
+  (experimental). The emulator works too, drawing on the CPU.
 - To build: a Mac with Xcode (the iOS SDK builds the parts that run inside iOS), the
   Android SDK (platform 36, build-tools) and NDK 29, CMake and Ninja, a JDK, Go and Python 3
   ([`uv`](https://github.com/astral-sh/uv) for `fw/isa_census.py`); for the scripts that
@@ -77,6 +82,7 @@ To build the app yourself:
 ```sh
 scripts/build.sh            # ikernel                -> build/android/ikernel
 scripts/build-audio.sh      # the speaker's driver   -> build/guest-audio
+scripts/build-dns.sh        # DNS for Network.framework -> build/guest-dns
 scripts/build-installer.sh  # the IPA installer      -> build/guest-installer
 scripts/build-apk.sh        # the Android app        -> build/apk/idroid.apk
 ```
@@ -195,6 +201,14 @@ where logs are within reach and any `ikernel` option can be given:
 
 Inside the app the same options go, one per line, into `files/ikernel.args`; a guest
 program named in `files/ikernel.run` runs instead of launchd.
+
+**Guest networking** uses Android sockets and the app’s network access. Outbound access is enabled by default for every
+guest app and background service, including daemons started before an app is opened. The optional `idroid-dns` daemon
+answers Network.framework address lookups through Android’s resolver (IPv4 only).
+Network.framework sees a single interface. Network changes are not signalled yet.
+WebKit Networking falls back to TCP for HTTPS. Its IPv4 UDP port 443 attempts via
+`connectx` return `ENETUNREACH` because QUIC path migration requires NECP flow
+registrations that the kernel does not yet provide.
 
 **The panel link** (`kernel/hostlink.h`) is how the screen leaves `ikernel`: a TCP socket
 on 127.0.0.1:27042 served by the process that owns the framebuffer (backboardd). Frames

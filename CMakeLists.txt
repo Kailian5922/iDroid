@@ -19,12 +19,14 @@ add_executable(ikernel
   kernel/commpage.cpp
   kernel/path.cpp
   kernel/signals.cpp
+  kernel/isa_compat.cpp
   kernel/entry.S
   kernel/trap.cpp
   kernel/bsd.cpp
   kernel/bsd_sysctl.cpp
   kernel/bsd_proc.cpp
   kernel/bsd_fs.cpp
+  kernel/bsd_net.cpp
   kernel/bsd_misc.cpp
   kernel/codesign.cpp
   kernel/mach.cpp

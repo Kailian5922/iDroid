@@ -119,13 +119,63 @@ build_record() {
     echo "built $H/bin/record-device"
 }
 
-[ $# -gt 0 ] || set -- lib bundle host
+build_adrenotools() {
+    local B=$GPU_OUT/adrenotools/build OUT=$GPU_OUT/adrenotools/lib
+    mkdir -p "$B" "$OUT"
+    cmake -S "$ADRENOTOOLS" -B "$B" -G Ninja \
+        -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+        -DANDROID_ABI=arm64-v8a \
+        -DANDROID_PLATFORM=android-29 \
+        -DANDROID_STL=c++_static \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DBUILD_SHARED_LIBS=ON
+    cmake --build "$B"
+    cp "$B/libadrenotools.so" \
+       "$B/src/hook/libhook_impl.so" \
+       "$B/src/hook/libmain_hook.so" \
+       "$B/src/hook/libfile_redirect_hook.so" \
+       "$B/src/hook/libgsl_alloc_hook.so" "$OUT/"
+    echo "built $OUT"
+}
+
+build_turnip() {
+    local CACHE=$REPO/work/cache/turnip OUT=$GPU_OUT/turnip
+    local ZIP=$CACHE/turnip_amaral_26.3.0-devel_v4.7.7.2.zip
+    local URL="https://github.com/rickamaral94/Amaral-Adreno-Tools/releases/download/mesa-26.3.0-devel-v4.7.7.2/turnip_amaral_26.3.0-devel_v4.7.7.2.zip"
+    local SHA="25328080e46a7090653a8e67e18f1e30019340d6e51696be393f936212d1446b"
+    mkdir -p "$CACHE" "$OUT"
+    sha_of() {
+        if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$1" | awk '{print $1}'
+        else
+            shasum -a 256 "$1" | awk '{print $1}'
+        fi
+    }
+    if [ ! -f "$ZIP" ] || [ "$(sha_of "$ZIP")" != "$SHA" ]; then
+        curl -fL --retry 3 -o "$ZIP.tmp" "$URL"
+        if [ "$(sha_of "$ZIP.tmp")" != "$SHA" ]; then
+            rm -f "$ZIP.tmp"
+            echo "build-gpu.sh: Turnip SHA-256 mismatch" >&2
+            exit 1
+        fi
+        mv "$ZIP.tmp" "$ZIP"
+    fi
+    rm -rf "$OUT" && mkdir -p "$OUT"
+    unzip -q -o "$ZIP" -d "$OUT"
+    test -f "$OUT/libvulkan_freedreno.so"
+    test -f "$OUT/meta.json"
+    echo "prepared $OUT (Turnip Mesa 26.3.0-devel)"
+}
+
+[ $# -gt 0 ] || set -- lib bundle host adrenotools turnip
 for part in "$@"; do
     case "$part" in
         lib) build_lib ;;
         bundle) build_bundle ;;
         host) build_host ;;
+        adrenotools) build_adrenotools ;;
+        turnip) build_turnip ;;
         record) build_record ;;
-        *) echo "build-gpu.sh: no part '$part' (lib, bundle, host, record)" >&2; exit 2 ;;
+        *) echo "build-gpu.sh: no part '$part' (lib, bundle, host, adrenotools, turnip, record)" >&2; exit 2 ;;
     esac
 done

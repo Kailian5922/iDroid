@@ -224,16 +224,16 @@ one per line, which replaces the host's `-v` for that boot.
   threadgroup memory and barriers). Its blurs are switched to render passes for that; the
   backdrop's capture and the variable blur still run as kernels.
   `tests/guest/metalblur.m` times one of the kernels by itself.
-- **Garbage where a shader reads the attachment it draws into.** The Today View's widget
-  corners show coloured speckle and the App Library's folders noise behind them; software
-  rendering has neither. Both come from one path, found by turning parts of it off one at
-  a time and comparing the App Library against a known-clean picture of the same scene
-  (pixels that differ over the pods' area; the scene repeats exactly, so two clean boots
-  differ in 0 pixels):
+- **Garbage where a shader reads the attachment it draws into (worked around).**
+  The Today View's widget corners show coloured speckle and the App Library's folders
+  noise behind them; software rendering has neither. Both come from one path, found by
+  turning parts of it off one at a time and comparing the App Library against a
+  known-clean picture of the same scene (pixels that differ over the pods' area;
+  the scene repeats exactly, so two clean boots differ in 0 pixels):
 
   | What was changed | Pixels differing |
   | --- | --- |
-  | nothing (as it ships) | 73662 |
+  | baseline (before the fix) | 73662 |
   | heap textures zeroed as they are made | 73790 |
   | `VK_EXT_rasterization_order_attachment_access` enabled (the device has it) | 73403 |
   | every unwritten input-attachment binding filled | 84351 |
@@ -254,12 +254,9 @@ one per line, which replaces the host's `-v` for that boot.
   Reading every `[[color(n)]]` through the copy form instead costs no frame rate that the
   measurements separate: flinging the Home Screen gave 57 and 79 frames a second with the
   path on and 68 and 43 with it off, four boots interleaved, while taking *every*
-  attachment read through the copy form gave 42 to 49 against 60 to 66. What is left is to
-  find why the read itself is wrong — both paths end in the same `OpImageRead` of the
-  input attachment, so the fault is likely in how the draws are ordered or in the
-  descriptor, not in the read — and to fix it in a form that can ship: the switches used
-  here are `M2V_DIAG_*` environment variables in a working copy, which metal2vulkan's
-  rules do not allow on a product path.
+  attachment read through the copy form gave 42 to 49 against 60 to 66. iDroid now uses the
+  copy for `[[color(n)]]` reads when a sampled copy is available on the subpass path. The
+  exact reason the in-place read returns garbage is still unknown.
 - Video: a YCbCr `444f` plane texture samples a wrong green on Adreno, and render targets
   of the `RGB84442P` plane format are refused.
 - In `gpu-host`: surface seeds and refills, dormant blocks and the copying form of the
@@ -277,9 +274,29 @@ wants Mesa's KosmicKrisp driver beside the executable (`libvulkan_kosmickrisp.dy
 `libvulkan.1.dylib`), and its build wants `ld.lld` and `lld-link` on the path (the NDK
 has them).
 
+## Snapdragon 8 Gen 2 (Adreno 740) & Mesa Turnip
+
+Qualcomm's stock Vulkan driver on Snapdragon 8 Gen 2 (SM8550 / Adreno 740) does not report
+`shaderInt64`, which `metal2vulkan` requires for 64-bit buffer device addresses. To run hardware
+rendering on Adreno 740 (and other Adreno GPUs whose stock driver is below the floor), the app
+bundles `libadrenotools` (`scripts/build-gpu.sh adrenotools`) and Mesa Turnip 26.3.0-devel
+(`scripts/build-gpu.sh turnip`, `libvulkan_freedreno.so`, Vulkan 1.4 with `shaderInt64`,
+`storageBuffer8BitAccess`, and `VK_EXT_attachment_feedback_loop_layout`):
+
+- `metal2vulkan-runtime` treats `VK_EXT_calibrated_timestamps` as optional (and leaves it disabled
+  on Android Mesa Turnip KGSL where the timestamp ioctl is unimplemented), falling back to
+  completion-anchored GPU timestamp spans.
+- `reims-vgpu-vulkan` loads `libadrenotools.so` on Android when `IDROID_VK_DRIVER_DIR` and
+  `IDROID_VK_DRIVER_LIB` are set (inherited by `reims-vgpu-compile`), opening Android's
+  `libvulkan.so` with the custom ICD while keeping `VK_KHR_android_surface` swapchain support.
+- In the app (`Settings -> GPU driver`), **Auto** mode automatically selects bundled Turnip on
+  Snapdragon 8 Gen 2 (and falls back to Turnip on other Adreno GPUs if the system driver is
+  refused). Users can also import newer AdrenoTools `.zip` packages, toggle the Samsung OneUI UBWC
+  fix (`FD_DEV_FEATURES=enable_tp_ubwc_flag_hint=1`), or enable Adreno KGSL turbo clocks.
+
 ## Licenses
 
 reims-vgpu and metal2vulkan are their authors', each under the GNU GPL version 2 or later
 or the GNU LGPL version 3 or later, at the user's choice. The patches here are changes to
 them and carry their licenses. `gpu-host` includes reims-vgpu's wire and kext headers and
-links its library.
+links its library. `libadrenotools` and `liblinkernsbypass` are BSD-2-Clause; Mesa Turnip is MIT.

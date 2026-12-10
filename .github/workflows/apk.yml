@@ -1,20 +1,22 @@
 # Builds the Android app with every part (ikernel, fwprep, the GPU path, the speaker's driver,
-# the IPA installer) on a Mac, as scripts/build-*.sh do by hand, and keeps it as the run's
+# the IPA installer and DNS bridge) on a Mac, as scripts/build-*.sh do by hand, and keeps it as the run's
 # artifact. A tag v* also puts it on that tag's release: a release made here is the latest at
 # once (not a pre-release), which the app's check for new versions offers (UpdateCheck.java).
 #
-# Signing: the repository secret ANDROID_KEYSTORE (build/debug.keystore, base64) signs with the
-# project's key, so a build installs over the last one. Without it (pull requests from forks)
-# a key made for the run signs it; a tag will not be released that way.
+# Signing: set repository secrets ANDROID_KEYSTORE (keystore file, base64) and optionally
+# ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD (defaulting to
+# android / debug / store password) so every build shares one fixed signature and installs
+# over the last one. Without ANDROID_KEYSTORE a temporary key is made for the run; a tag
+# release refuses to publish without it.
 name: APK
 
 on:
   push:
     branches: [main]
     tags: ['v*']
-    paths-ignore: ['site/**', '**/*.md', '.github/workflows/site.yml']
+    paths-ignore: ['site/**', '**/*.md', '.github/workflows/site.yml', '.github/workflows/issues.yml', '.github/ISSUE_TEMPLATE/**']
   pull_request:
-    paths-ignore: ['site/**', '**/*.md', '.github/workflows/site.yml']
+    paths-ignore: ['site/**', '**/*.md', '.github/workflows/site.yml', '.github/workflows/issues.yml', '.github/ISSUE_TEMPLATE/**']
   workflow_dispatch:
 
 concurrency:
@@ -55,7 +57,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             work/src/reims-vgpu/target
-          key: gpu-${{ hashFiles('scripts/gpu-sources.sh', 'gpu/patches/*') }}
+            work/cache/turnip
+          key: gpu-${{ hashFiles('scripts/gpu-sources.sh', 'scripts/build-gpu.sh', 'gpu/patches/*') }}
           restore-keys: gpu-
 
       - name: GPU sources
@@ -67,12 +70,13 @@ jobs:
 
       - name: ikernel
         run: scripts/build.sh
-      - name: Speaker driver and IPA installer (iOS)
+      - name: Speaker driver, IPA installer and DNS bridge (iOS)
         run: |
           scripts/build-audio.sh
           scripts/build-installer.sh
-      - name: GPU library, Metal bundle, host
-        run: JOBS=$(sysctl -n hw.ncpu) scripts/build-gpu.sh lib bundle host
+          scripts/build-dns.sh
+      - name: GPU library, Metal bundle, host, adrenotools, Turnip
+        run: JOBS=$(sysctl -n hw.ncpu) scripts/build-gpu.sh lib bundle host adrenotools turnip
 
       - name: Signing key
         env:
@@ -80,7 +84,7 @@ jobs:
         run: |
           mkdir -p build
           if [ -n "$KEYSTORE" ]; then
-            echo "$KEYSTORE" | base64 --decode > build/debug.keystore
+            printf '%s' "$KEYSTORE" | tr -d ' \t\r\n' | base64 --decode > build/debug.keystore
           elif [[ "$GITHUB_REF" == refs/tags/* ]]; then
             echo "::error::a release needs the project's key (secret ANDROID_KEYSTORE)"; exit 1
           else
@@ -88,10 +92,14 @@ jobs:
           fi
 
       - name: APK
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           scripts/build-apk.sh | tee build/apk.log
           # Every part is in it: build-apk.sh only warns about a missing one.
-          if grep '^build-apk.sh: no' build/apk.log; then exit 1; fi
+          if grep '^build-apk.sh: no ' build/apk.log | grep -v '^build-apk.sh: no git tag:'; then exit 1; fi
           NAME=iDroid-${GITHUB_REF_NAME//\//-}
           [[ "$GITHUB_REF" == refs/tags/* ]] || NAME=iDroid-$(git rev-parse --short HEAD)
           mkdir -p out && cp build/apk/idroid.apk "out/$NAME.apk"

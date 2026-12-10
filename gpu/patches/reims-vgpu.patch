@@ -1210,7 +1210,7 @@ index fbb9df4f159d37a9514e3e35edf9d87b59b7294c..8b194a8c2daf9e6ae294df662df09865
  pub mod os;
  pub mod pacing;
 diff --git a/crates/reims-vgpu-vulkan/src/os.rs b/crates/reims-vgpu-vulkan/src/os.rs
-index 2377a576dae11010a55e3ada9306aa79acab8304..0a1bad855d5019f66f1d543b08b72c6bad45e5cb 100644
+index 2377a576dae11010a55e3ada9306aa79acab8304..491fcac9ac227ee023e145bfac98e27786b932a9 100644
 --- a/crates/reims-vgpu-vulkan/src/os.rs
 +++ b/crates/reims-vgpu-vulkan/src/os.rs
 @@ -25,11 +25,11 @@ pub(crate) mod compile_helper;
@@ -1285,7 +1285,7 @@ index 2377a576dae11010a55e3ada9306aa79acab8304..0a1bad855d5019f66f1d543b08b72c6b
  pub(crate) use host_os::{learn_dma_buf_granule, views_need_files};
  /// The Objective-C message layer the window's AppKit side sends through, on macOS
  /// (`os/macos/msg.rs`).
-@@ -114,7 +114,9 @@ pub use macos::msg;
+@@ -114,17 +114,23 @@ pub use macos::msg;
  pub(crate) use wsi::seen;
  /// The window system's extensions of the rt platform's instance and device
  /// (`crate::rt_platform::device`).
@@ -1294,8 +1294,29 @@ index 2377a576dae11010a55e3ada9306aa79acab8304..0a1bad855d5019f66f1d543b08b72c6b
 +    WINDOW_SPARE_IMAGES, WINDOW_TAKES_MAILBOX, rt_instance_extensions, rt_present_fences,
 +};
  
- /// The rt platform's instance with `extensions`: on macOS with the Vulkan driver the platform
- /// runs there, Mesa's KosmicKrisp, which the process loads (`os/macos/rt_driver.rs`); elsewhere
+-/// The rt platform's instance with `extensions`: on macOS with the Vulkan driver the platform
+-/// runs there, Mesa's KosmicKrisp, which the process loads (`os/macos/rt_driver.rs`); elsewhere
+-/// rt's `Instance::new`, over the drivers the host's loader finds.
++/// The rt platform's instance with `extensions`: on macOS with Mesa's KosmicKrisp
++/// (`os/macos/rt_driver.rs`), on Android with an optional custom Vulkan driver via
++/// `libadrenotools` (`os/linux/rt_driver.rs`), and elsewhere rt's `Instance::new` over the drivers
++/// the host's loader finds.
+ #[cfg(target_os = "macos")]
+ pub(crate) use macos::rt_instance;
+-/// The rt platform's instance with `extensions`: on macOS with the Vulkan driver the platform
+-/// runs there, Mesa's KosmicKrisp, which the process loads (`os/macos/rt_driver.rs`); elsewhere
+-/// rt's `Instance::new`, over the drivers the host's loader finds.
+-#[cfg(not(target_os = "macos"))]
++/// The rt platform's instance with `extensions`: on Android with an optional custom Vulkan driver
++/// via `libadrenotools` (`os/linux/rt_driver.rs`), else rt's `Instance::new`.
++#[cfg(target_os = "android")]
++pub(crate) use linux::rt_instance;
++/// The rt platform's instance with `extensions`: elsewhere rt's `Instance::new`, over the drivers
++/// the host's loader finds.
++#[cfg(not(any(target_os = "macos", target_os = "android")))]
+ pub(crate) fn rt_instance(
+     extensions: &[&std::ffi::CStr],
+ ) -> Result<metal2vulkan_runtime::Instance, metal2vulkan_runtime::Error> {
 diff --git a/crates/reims-vgpu-vulkan/src/os/compile_helper.rs b/crates/reims-vgpu-vulkan/src/os/compile_helper.rs
 index 2e76789e6aa4cf6e939d72f4c8f5654df3e6125b..fdfa4b2cff304dccfbcfe3bb222a89c7f659c168 100644
 --- a/crates/reims-vgpu-vulkan/src/os/compile_helper.rs
@@ -1368,7 +1389,7 @@ index c4fd9f4f8ab4440f27d0b11a7b63e218788dc10f..f3f802315ac6e25858c9d5d211b670d9
          let name = c"rvg-files-test";
          // SAFETY: a NUL-terminated name; the descriptor is owned from here on.
 diff --git a/crates/reims-vgpu-vulkan/src/os/linux.rs b/crates/reims-vgpu-vulkan/src/os/linux.rs
-index 6f2f0537d7833526e03ed4b7e3c2102f202e48d6..6080fe93ab81a0aba5f77d17ac95d682201a9c7e 100644
+index 6f2f0537d7833526e03ed4b7e3c2102f202e48d6..5d5042b8930c7b34e047031b7657c03124add26f 100644
 --- a/crates/reims-vgpu-vulkan/src/os/linux.rs
 +++ b/crates/reims-vgpu-vulkan/src/os/linux.rs
 @@ -2,9 +2,9 @@
@@ -1384,7 +1405,25 @@ index 6f2f0537d7833526e03ed4b7e3c2102f202e48d6..6080fe93ab81a0aba5f77d17ac95d682
  
  mod budget;
  mod clock;
-@@ -45,12 +45,20 @@ pub(crate) use vm::tests::{PAGE, mapped, writable};
+@@ -15,6 +15,8 @@ mod heap_trim;
+ mod hints;
+ mod import;
+ mod lease;
++#[cfg(target_os = "android")]
++mod rt_driver;
+ mod thread_times;
+ mod threads;
+ mod vm;
+@@ -33,6 +35,8 @@ pub use heap_trim::make_ended;
+ pub(crate) use import::{FreshImports, imports_need_files, several_dma_bufs_refused};
+ pub(crate) use import::{learn_dma_buf_granule, views_need_files};
+ pub use lease::{GuestMemoryLease, lease_guest_memory};
++#[cfg(target_os = "android")]
++pub(crate) use rt_driver::rt_instance;
+ pub(crate) use thread_times::{keep_thread_name, thread_times};
+ pub use threads::LinuxThreads;
+ pub use vm::{LinuxVm, RegionMemory};
+@@ -45,12 +49,20 @@ pub(crate) use vm::tests::{PAGE, mapped, writable};
  /// The instance's surface extensions a display's window may present over, besides
  /// `VK_KHR_surface`, each asked for where the loader lists it (`crate::os`'s `wsi`): Wayland's,
  /// XCB's and Xlib's, so a window opens over whichever the window library picks.
@@ -1405,6 +1444,277 @@ index 6f2f0537d7833526e03ed4b7e3c2102f202e48d6..6080fe93ab81a0aba5f77d17ac95d682
  /// The clocks.
  pub type OsClock = LinuxClock;
  /// The threads.
+diff --git a/crates/reims-vgpu-vulkan/src/os/linux/rt_driver.rs b/crates/reims-vgpu-vulkan/src/os/linux/rt_driver.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ba9e8609831b95c232280ffbc60ea3e2ff992cf2
+--- /dev/null
++++ b/crates/reims-vgpu-vulkan/src/os/linux/rt_driver.rs
+@@ -0,0 +1,265 @@
++//! The rt platform's instance on Android ([`rt_instance`]): when a custom Vulkan driver (such as
++//! Mesa Turnip for Snapdragon 8 Gen 2 / Adreno 740, whose stock Qualcomm driver lacks
++//! `shaderInt64`) is configured via environment variables, opens Android's `libvulkan.so` through
++//! `libadrenotools.so` so the Vulkan loader keeps full `VK_KHR_android_surface` / `ANativeWindow`
++//! swapchain support while loading the custom ICD; otherwise falls back to rt's own
++//! [`rt::Instance::new`].
++//!
++//! Environment variables (inherited automatically by `reims-vgpu-compile` child helpers):
++//! - `IDROID_VK_DRIVER_DIR`: directory holding the custom Vulkan driver `.so`.
++//! - `IDROID_VK_DRIVER_LIB`: filename of the custom Vulkan driver `.so` (e.g. `libvulkan_freedreno.so`).
++//! - `IDROID_VK_HOOK_DIR`: directory holding `libadrenotools.so`, `libhook_impl.so` and
++//!   `libmain_hook.so` (defaults to the directory of `current_exe()`).
++//! - `IDROID_VK_TEMP_DIR`: optional writable directory for patched libraries on Android API < 29.
++//! - `IDROID_VK_TURBO`: optional `"1"` to request Adreno KGSL turbo clocks via `adrenotools_set_turbo`.
++
++use std::ffi::{CStr, CString, c_char, c_int, c_void};
++use std::os::unix::ffi::OsStrExt as _;
++use std::path::{Path, PathBuf};
++use std::sync::OnceLock;
++
++use ash::vk;
++use metal2vulkan_runtime as rt;
++
++/// The log target.
++const TARGET: &str = "reims_vgpu_vulkan::rt_platform";
++
++/// `libadrenotools`'s shared library name in the app's native library directory.
++const ADRENOTOOLS_LIB: &str = "libadrenotools.so";
++
++/// `ADRENOTOOLS_DRIVER_CUSTOM` (`1 << 0`) from `adrenotools/priv.h`.
++const ADRENOTOOLS_DRIVER_CUSTOM: c_int = 1;
++
++const ENV_DRIVER_DIR: &str = "IDROID_VK_DRIVER_DIR";
++const ENV_DRIVER_LIB: &str = "IDROID_VK_DRIVER_LIB";
++const ENV_HOOK_DIR: &str = "IDROID_VK_HOOK_DIR";
++const ENV_TEMP_DIR: &str = "IDROID_VK_TEMP_DIR";
++const ENV_TURBO: &str = "IDROID_VK_TURBO";
++
++type OpenLibVulkanFn = unsafe extern "C" fn(
++    dlopen_mode: c_int,
++    feature_flags: c_int,
++    tmp_lib_dir: *const c_char,
++    hook_lib_dir: *const c_char,
++    custom_driver_dir: *const c_char,
++    custom_driver_name: *const c_char,
++    file_redirect_dir: *const c_char,
++    user_mapping_handle: *mut *mut c_void,
++) -> *mut c_void;
++
++type SetTurboFn = unsafe extern "C" fn(turbo: bool);
++
++static ROUTE: OnceLock<Route> = OnceLock::new();
++
++enum Route {
++    Custom {
++        driver: PathBuf,
++        get_instance_proc_addr: vk::PFN_vkGetInstanceProcAddr,
++    },
++    Own(String),
++}
++
++impl Route {
++    fn line(&self) -> String {
++        match self {
++            Self::Custom { driver, .. } => {
++                format!(
++                    "the rt platform's Vulkan driver: custom via libadrenotools, {}",
++                    driver.display()
++                )
++            }
++            Self::Own(why) => {
++                format!(
++                    "the rt platform's Vulkan driver: the system's, by rt's own instance ({why})"
++                )
++            }
++        }
++    }
++}
++
++/// The rt platform's instance with `extensions` on Android (the module's docs).
++pub(crate) fn rt_instance(extensions: &[&CStr]) -> Result<rt::Instance, rt::Error> {
++    let route = ROUTE.get_or_init(resolve_route);
++    log::info!(target: TARGET, "{}", route.line());
++    match route {
++        Route::Custom {
++            get_instance_proc_addr,
++            ..
++        } => {
++            // SAFETY: `get_instance_proc_addr` came from `adrenotools_open_libvulkan`'s opened
++            // `libvulkan.so`, which stays loaded for the rest of the process.
++            unsafe { rt::Instance::from_loader_proc_addr(*get_instance_proc_addr, extensions) }
++        }
++        Route::Own(_) => rt::Instance::new(extensions),
++    }
++}
++
++fn non_empty_env(name: &str) -> Option<PathBuf> {
++    std::env::var_os(name)
++        .filter(|value| !value.is_empty())
++        .map(PathBuf::from)
++}
++
++fn ensure_trailing_slash(path: &Path) -> Result<CString, String> {
++    let mut bytes = path.as_os_str().as_bytes().to_vec();
++    if !bytes.ends_with(b"/") {
++        bytes.push(b'/');
++    }
++    CString::new(bytes).map_err(|e| e.to_string())
++}
++
++fn path_to_cstring(path: &Path) -> Result<CString, String> {
++    CString::new(path.as_os_str().as_bytes()).map_err(|e| e.to_string())
++}
++
++fn resolve_route() -> Route {
++    let Some(driver_dir) = non_empty_env(ENV_DRIVER_DIR) else {
++        return Route::Own("no custom Vulkan driver configured".to_owned());
++    };
++    let Some(driver_lib) = non_empty_env(ENV_DRIVER_LIB) else {
++        return Route::Own(format!("{ENV_DRIVER_LIB} is not set"));
++    };
++    let driver_path = driver_dir.join(&driver_lib);
++    if !driver_path.is_file() {
++        return Route::Own(format!(
++            "custom Vulkan driver {} does not exist",
++            driver_path.display()
++        ));
++    }
++
++    let hook_dir = non_empty_env(ENV_HOOK_DIR).or_else(|| {
++        std::env::current_exe()
++            .ok()
++            .and_then(|exe| exe.parent().map(Path::to_path_buf))
++    });
++    let Some(hook_dir) = hook_dir else {
++        return Route::Own("cannot determine libadrenotools hook directory".to_owned());
++    };
++    let adrenotools_path = [
++        hook_dir.join(ADRENOTOOLS_LIB),
++        hook_dir.join("../lib").join(ADRENOTOOLS_LIB),
++    ]
++    .into_iter()
++    .find(|path| path.is_file());
++    let Some(adrenotools_path) = adrenotools_path else {
++        return Route::Own(format!(
++            "no {ADRENOTOOLS_LIB} in {} or ../lib",
++            hook_dir.display()
++        ));
++    };
++
++    let temp_dir = non_empty_env(ENV_TEMP_DIR);
++    let turbo = std::env::var(ENV_TURBO).is_ok_and(|value| value == "1");
++    match load_custom(
++        &adrenotools_path,
++        &hook_dir,
++        &driver_dir,
++        &driver_lib,
++        temp_dir.as_deref(),
++        turbo,
++    ) {
++        Ok(get_instance_proc_addr) => Route::Custom {
++            driver: driver_path,
++            get_instance_proc_addr,
++        },
++        Err(why) => {
++            log::warn!(
++                target: TARGET,
++                "custom Vulkan driver {} failed to load via libadrenotools: {why}",
++                driver_path.display()
++            );
++            Route::Own(format!("custom driver load failed: {why}"))
++        }
++    }
++}
++
++fn load_custom(
++    adrenotools_path: &Path,
++    hook_dir: &Path,
++    driver_dir: &Path,
++    driver_lib: &Path,
++    temp_dir: Option<&Path>,
++    turbo: bool,
++) -> Result<vk::PFN_vkGetInstanceProcAddr, String> {
++    let lib_c = path_to_cstring(adrenotools_path)?;
++    // SAFETY: `lib_c` is a valid C string naming our packaged `libadrenotools.so`.
++    let adrenotools = unsafe { libc::dlopen(lib_c.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
++    if adrenotools.is_null() {
++        return Err(format!("dlopen({ADRENOTOOLS_LIB}): {}", dl_error()));
++    }
++
++    // SAFETY: `adrenotools` is a live `dlopen` handle.
++    let open_sym = unsafe { libc::dlsym(adrenotools, c"adrenotools_open_libvulkan".as_ptr()) };
++    if open_sym.is_null() {
++        let why = dl_error();
++        // SAFETY: `adrenotools` is open and unused.
++        unsafe { libc::dlclose(adrenotools) };
++        return Err(format!("dlsym(adrenotools_open_libvulkan): {why}"));
++    }
++    // SAFETY: symbol matches the C declaration in `adrenotools/driver.h`.
++    let open_libvulkan: OpenLibVulkanFn =
++        unsafe { std::mem::transmute::<*mut c_void, OpenLibVulkanFn>(open_sym) };
++
++    let hook_dir_c = path_to_cstring(hook_dir)?;
++    let driver_dir_c = ensure_trailing_slash(driver_dir)?;
++    let driver_lib_c = path_to_cstring(driver_lib)?;
++    let temp_dir_c = temp_dir.map(ensure_trailing_slash).transpose()?;
++    let temp_ptr = temp_dir_c.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
++
++    // SAFETY: all non-null pointers are valid NUL-terminated C strings for the call duration;
++    // `ADRENOTOOLS_DRIVER_CUSTOM` uses only `custom_driver_dir` and `custom_driver_name`.
++    let vk_handle = unsafe {
++        open_libvulkan(
++            libc::RTLD_NOW,
++            ADRENOTOOLS_DRIVER_CUSTOM,
++            temp_ptr,
++            hook_dir_c.as_ptr(),
++            driver_dir_c.as_ptr(),
++            driver_lib_c.as_ptr(),
++            std::ptr::null(),
++            std::ptr::null_mut(),
++        )
++    };
++    if vk_handle.is_null() {
++        return Err(format!(
++            "adrenotools_open_libvulkan returned null ({})",
++            dl_error()
++        ));
++    }
++
++    // SAFETY: `vk_handle` is a live handle to Android's patched `libvulkan.so`.
++    let proc_sym = unsafe { libc::dlsym(vk_handle, c"vkGetInstanceProcAddr".as_ptr()) };
++    if proc_sym.is_null() {
++        let why = dl_error();
++        // SAFETY: `vk_handle` is open and unused.
++        unsafe { libc::dlclose(vk_handle) };
++        return Err(format!("dlsym(vkGetInstanceProcAddr): {why}"));
++    }
++
++    if turbo {
++        // SAFETY: `adrenotools` is live; `adrenotools_set_turbo` takes a single C `bool`.
++        let turbo_sym = unsafe { libc::dlsym(adrenotools, c"adrenotools_set_turbo".as_ptr()) };
++        if !turbo_sym.is_null() {
++            let set_turbo: SetTurboFn =
++                unsafe { std::mem::transmute::<*mut c_void, SetTurboFn>(turbo_sym) };
++            unsafe { set_turbo(true) };
++            log::info!(target: TARGET, "requested Adreno KGSL turbo clocks");
++        }
++    }
++
++    // Both `adrenotools` and `vk_handle` stay loaded for the rest of the process.
++    // SAFETY: `proc_sym` is `libvulkan.so`'s `vkGetInstanceProcAddr`.
++    Ok(unsafe { std::mem::transmute::<*mut c_void, vk::PFN_vkGetInstanceProcAddr>(proc_sym) })
++}
++
++fn dl_error() -> String {
++    // SAFETY: `dlerror` returns null or a C string valid until the next `dl*` call.
++    let text = unsafe { libc::dlerror() };
++    if text.is_null() {
++        return "no error text".to_owned();
++    }
++    // SAFETY: non-null NUL-terminated C string.
++    unsafe { CStr::from_ptr(text) }
++        .to_string_lossy()
++        .into_owned()
++}
 diff --git a/crates/reims-vgpu-vulkan/src/os/linux/threads.rs b/crates/reims-vgpu-vulkan/src/os/linux/threads.rs
 index 4a7af436e48a1b810b5f1980ae763120ae494ebf..af1ffe7bbcc2ccb72ab53910445404dc5be2c27e 100644
 --- a/crates/reims-vgpu-vulkan/src/os/linux/threads.rs
@@ -3491,7 +3801,7 @@ index 8d27d877b61a70b4aad2a575c65702fc526dc4ef..e485c0c77937b7360d7e4e4c0a712440
  #import "RgfxUnsupported.h"
  #import "RgfxUploads.h"
  
-@@ -1939,6 +1940,9 @@ @implementation RgfxCmdBuffer {
+@@ -1939,6 +1940,9 @@ enum RgfxStage : unsigned {
  	// names leaves the host before it runs, as Metal's buffer with retained references keeps what
  	// it encodes.
  	RgfxKept _kept;
@@ -3501,7 +3811,7 @@ index 8d27d877b61a70b4aad2a575c65702fc526dc4ef..e485c0c77937b7360d7e4e4c0a712440
  	// The IOSurface copies this buffer writes, written back to their surfaces' pages
  	// when it completes (RgfxIOSurface.h).
  	std::vector<std::shared_ptr<void>> _surfaceWrites;
-@@ -2145,6 +2149,7 @@ - (void)rgfxEndAtSecondEncoder:(const char *)maker
+@@ -2145,6 +2149,7 @@ enum RgfxStage : unsigned {
  	if (programmed && !rgfxTakesSamplePositions(self.device, positions))
  		return nil;
  	noteRenderPassWrites(_encoder, renderPassDescriptor);
@@ -3509,7 +3819,7 @@ index 8d27d877b61a70b4aad2a575c65702fc526dc4ef..e485c0c77937b7360d7e4e4c0a712440
  	RgfxRenderPassVisibility visibility;
  	const bool visible = fillVisibility(_encoder, renderPassDescriptor, &visibility);
  	RgfxRenderPassRateMap rateMap;
-@@ -2281,6 +2286,7 @@ - (void)rgfxEncodeVideoSession:(uint64_t)session
+@@ -2281,6 +2286,7 @@ enum RgfxStage : unsigned {
  	if (programmed && !rgfxTakesSamplePositions(self.device, positions))
  		return nil;
  	noteRenderPassWrites(_encoder, renderPassDescriptor);
@@ -3517,7 +3827,7 @@ index 8d27d877b61a70b4aad2a575c65702fc526dc4ef..e485c0c77937b7360d7e4e4c0a712440
  	RgfxRenderPassVisibility visibility;
  	const bool visible = fillVisibility(_encoder, renderPassDescriptor, &visibility);
  	RgfxRenderPassRateMap rateMap;
-@@ -2344,6 +2350,14 @@ - (void)commit
+@@ -2344,6 +2350,14 @@ enum RgfxStage : unsigned {
  	// so whichever thread posts this buffer (rgfxPost, after _readyToPost's release) posts the
  	// held first (RgfxSerializer::postHeldCreates, publishVia).
  	std::atomic_thread_fence(std::memory_order_acquire);
@@ -3619,7 +3929,7 @@ index 943fc9c8253171c039a06946db1c59fc59b59658..8d671cd98656334425c20d0263b87cc0
  
  #include <cstdio>
  #include <mutex>
-@@ -120,6 +122,38 @@ void noteNil(const char *creator, const char *cause, const std::string &asked)
+@@ -120,6 +122,38 @@ const char *noCopyCause(NSUInteger length, NSUInteger maxLength)
  
  } // namespace
  
@@ -3658,7 +3968,7 @@ index 943fc9c8253171c039a06946db1c59fc59b59658..8d671cd98656334425c20d0263b87cc0
  @implementation RgfxMetalDevice (Resources)
  
  // --- buffers -----------------------------------------------------------------
-@@ -297,6 +331,11 @@ @implementation RgfxMetalDevice (Resources)
+@@ -297,6 +331,11 @@ const char *noCopyCause(NSUInteger length, NSUInteger maxLength)
  {
  	// A diagnostic of an ask for protection options; the make answers as without them.
  	rgfxNoteProtectionAsk(RgfxProtectionMake::surfaceTexture, descriptor);
@@ -3670,7 +3980,7 @@ index 943fc9c8253171c039a06946db1c59fc59b59658..8d671cd98656334425c20d0263b87cc0
  	// Where Metal ends the process, so does the bundle, sending nothing; else over this
  	// process's copy of the plane in the device region, synced with the surface's pages
  	// (RgfxIOSurface.h).
-@@ -394,6 +433,61 @@ @implementation RgfxMetalDevice (Resources)
+@@ -394,6 +433,61 @@ const char *noCopyCause(NSUInteger length, NSUInteger maxLength)
  	                                bytesPerRow:bytesPerRow];
  }
  
@@ -3736,7 +4046,7 @@ diff --git a/guest/bundle/src/RgfxMetalDevice.mm b/guest/bundle/src/RgfxMetalDev
 index 968d6e463b04669349f1774467dbc0ede0df1608..fa4b61b0c7ebebfb74d5d92cbc58808da060e23e 100644
 --- a/guest/bundle/src/RgfxMetalDevice.mm
 +++ b/guest/bundle/src/RgfxMetalDevice.mm
-@@ -2160,7 +2160,11 @@ - (BOOL)supportsPlacementSparse
+@@ -2160,7 +2160,11 @@ static NSString *rgfxHostNameOf(const RgfxCaps &caps)
  - (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily
  {
  	// By raw value: the blob lists every family of the host's SDK and -1009, the device-info
@@ -3749,7 +4059,7 @@ index 968d6e463b04669349f1774467dbc0ede0df1608..fa4b61b0c7ebebfb74d5d92cbc58808d
  	return _caps.supportsFamily(static_cast<int64_t>(gpuFamily));
  }
  
-@@ -2175,6 +2179,9 @@ - (BOOL)rgfxAppleRules
+@@ -2175,6 +2179,9 @@ static NSString *rgfxHostNameOf(const RgfxCaps &caps)
  
  - (BOOL)supportsFeatureSet:(MTLFeatureSet)featureSet
  {
@@ -3759,7 +4069,7 @@ index 968d6e463b04669349f1774467dbc0ede0df1608..fa4b61b0c7ebebfb74d5d92cbc58808d
  	return _caps.supportsFeatureSet(static_cast<uint64_t>(featureSet));
  }
  
-@@ -2736,13 +2743,14 @@ - (id)newResourceGroupFromResources:(const id<MTLResource> _Nonnull *)resources
+@@ -2736,13 +2743,14 @@ static NSString *rgfxHostNameOf(const RgfxCaps &caps)
  	return nil;
  }
  
