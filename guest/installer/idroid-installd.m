@@ -58,6 +58,17 @@ static void watchHome(void) {
   notify_register_dispatch("com.apple.springboard.finishedstartup", &token,
                            dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(int t) {
     (void)t;
+    // The Android panel is portrait. Without a motion sensor, backboardd can leave
+    // its orientation unknown and AssistiveTouch waits for nonempty screen bounds.
+    const char *orientation = "com.apple.backboardd.rawOrientation";
+    int orientationToken;
+    if (notify_register_check(orientation, &orientationToken) == NOTIFY_STATUS_OK) {
+      uint64_t state;
+      if (notify_get_state(orientationToken, &state) == NOTIFY_STATUS_OK && state == 0 &&
+          notify_set_state(orientationToken, 1 /* portrait */) == NOTIFY_STATUS_OK)
+        notify_post(orientation);
+      notify_cancel(orientationToken);
+    }
     mkdir("/private/var/idroid", 0755);
     char part[sizeof kHomeReady + 5];
     snprintf(part, sizeof part, "%s.part", kHomeReady);

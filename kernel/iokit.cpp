@@ -27,6 +27,7 @@
 #include "log.h"
 #include "path.h"
 #include "signals.h"
+#include "shm.h"
 #include "vm.h"
 
 namespace idroid::iokit {
@@ -435,12 +436,7 @@ int add_node(const Value& v, int parent) {
   return idx;
 }
 
-// The GPU, as Metal looks for it: an IOAcceleratorES that names the bundle in
-// /System/Library/Extensions to load and the device class in it (reims-vgpu's guest Metal
-// bundle). Published only where there is a GPU device (kernel/gpu.cpp): Metal takes the
-// hardware path in every process that finds one.
-void add_accelerator() {
-  if (!gpu::present()) return;
+void add_virtual_services() {
   int platform = -1;
   uint64_t top = 0;
   for (size_t i = 0; i < g_nodes.size(); ++i) {
@@ -448,6 +444,22 @@ void add_accelerator() {
     if (g_nodes[i].id > top) top = g_nodes[i].id;
   }
   if (platform < 0) return;
+  auto publish = [&](Node n) {
+    n.id = ++top;
+    n.planes = 1;
+    n.props.t = Value::kDict;
+    n.parent = platform;
+    g_nodes[platform].children.push_back(static_cast<int>(g_nodes.size()));
+    g_nodes.push_back(std::move(n));
+  };
+
+  Node hid;
+  hid.name = hid.cls = "IOHIDResource";
+  hid.chain = {"IOHIDResource", "IOService", "IORegistryEntry", "OSObject"};
+  publish(std::move(hid));
+
+  // Metal looks up the guest driver bundle on an IOAcceleratorES service.
+  if (!gpu::present()) return;
   auto str = [](const char* s) {
     Value v;
     v.t = Value::kString;
@@ -457,17 +469,12 @@ void add_accelerator() {
   Node n;
   n.name = n.cls = "RgfxAccelerator";
   n.chain = {"RgfxAccelerator", gpu::kServiceClass, "IOService", "IORegistryEntry", "OSObject"};
-  n.id = top + 1;
-  n.planes = 1;
-  n.props.t = Value::kDict;
   n.props.dict = {{"IOClass", str("RgfxAccelerator")},
                   {"IOProviderClass", str("IOResources")},
                   {"IOMatchCategory", str(gpu::kServiceClass)},
                   {"MetalPluginName", str("reims-graphics")},
                   {"MetalPluginClassName", str("RgfxMetalDevice")}};
-  n.parent = platform;
-  g_nodes[platform].children.push_back(static_cast<int>(g_nodes.size()));
-  g_nodes.push_back(std::move(n));
+  publish(std::move(n));
 }
 
 void load() {
@@ -492,7 +499,7 @@ void load() {
   Value root;
   if (!BinParser(buf.data(), buf.size()).parse(&root)) fatal("IOKit registry: bad file");
   add_node(root, -1);
-  add_accelerator();
+  add_virtual_services();
   ILOG(kLoad, "IOKit registry: %zu nodes", g_nodes.size());
 }
 
@@ -668,6 +675,8 @@ std::vector<Iterator> g_iters;
 struct Connection {
   int node;
   uint32_t type;
+  bool home_button = false;
+  uint64_t report_queue = 0;
 };
 std::vector<Connection> g_conns;
 
@@ -1228,12 +1237,12 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
 
 // A button is a key of the consumer page (0x30 power: the side button, 0xE9 and 0xEA
 // volume), down or up.
-void key_from_host(HidService& d, uint32_t usage_page, uint32_t usage, bool down) {
+void enqueue_key(HidService& d, uint32_t usage_page, uint32_t usage, bool down, uint64_t timestamp = 0) {
   struct {
     HidEventHeader h;
     HidKeyboardEventData e;
   } __attribute__((packed)) q{};
-  q.h.timestamp = mach_time_of(0);
+  q.h.timestamp = timestamp ? timestamp : mach_time_of(0);
   q.h.sender = g_nodes[d.node].id;
   q.h.options = kHidOptAbsolute;
   q.h.event_count = 1;
@@ -1268,7 +1277,79 @@ void input_from_host(const hostlink::Input& in) {
     } else if (f.source != in.source) return;
     touch_from_host(*d, in.a, in.b, in.x, in.y, in.time_ns);
   } else if (in.kind == hostlink::Input::kKey) {
-    if (HidService* d = hid_service_for_page(kUsagePageConsumer)) key_from_host(*d, in.a >> 16, in.a & 0xffff, in.b != 0);
+    if (HidService* d = hid_service_for_page(kUsagePageConsumer)) enqueue_key(*d, in.a >> 16, in.a & 0xffff, in.b != 0);
+  }
+}
+
+// User devices and the event system live in different guest processes. Deliver reports
+// in order to the process that owns the consumer service's IODataQueue and Mach port.
+struct ButtonReport { uint64_t timestamp; bool down; };
+struct ButtonReports {
+  shm::Lock lock;
+  std::atomic<uint32_t> changed;
+  uint32_t head, count;
+  ButtonReport pending[32];
+};
+ButtonReports* g_buttons;
+pid_t g_button_reader;
+
+int32_t submit_button(ButtonReport report) {
+  shm::Hold hold(g_buttons->lock);
+  const size_t capacity = std::size(g_buttons->pending);
+  if (g_buttons->count == capacity) return kIOReturnNoSpace;
+  g_buttons->pending[(g_buttons->head + g_buttons->count) % capacity] = report;
+  ++g_buttons->count;
+  shm::wake_all(&g_buttons->changed);
+  return 0;
+}
+
+void* deliver_buttons(void*) {
+  for (;;) {
+    ButtonReport report;
+    const uint32_t seen = g_buttons->changed.load();
+    bool have;
+    {
+      shm::Hold hold(g_buttons->lock);
+      have = g_buttons->count != 0;
+      if (have) {
+        report = g_buttons->pending[g_buttons->head];
+        g_buttons->head = (g_buttons->head + 1) % std::size(g_buttons->pending);
+        --g_buttons->count;
+      }
+    }
+    if (!have) {
+      shm::wait(&g_buttons->changed, seen, -1);
+      continue;
+    }
+    std::lock_guard<std::mutex> hold(g_hid_lock);
+    if (auto* d = hid_service_for_page(kUsagePageConsumer))
+      enqueue_key(*d, kUsagePageConsumer, 0x40, report.down, report.timestamp);
+  }
+}
+
+int32_t button_method(Connection& cn, uint32_t selector, const std::vector<uint64_t>& scalars,
+                      const std::string& input) {
+  switch (selector) {
+    case 0: {  // Create: consumer control, one Menu bit followed by seven padding bits.
+      constexpr uint8_t descriptor[] = {
+        0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01, 0x09, 0x40, 0x15, 0x00, 0x25, 0x01, 0x75,
+        0x01, 0x95, 0x01, 0x81, 0x02, 0x75, 0x07, 0x95, 0x01, 0x81, 0x01, 0xc0,
+      };
+      Value props;
+      if (!parse_matching(input, &props)) return kIOReturnBadArgument;
+      const Value* d = props.get("ReportDescriptor");
+      if (!d || d->t != Value::kData || d->s.size() != sizeof descriptor ||
+          memcmp(d->s.data(), descriptor, sizeof descriptor)) return kIOReturnUnsupported;
+      cn.home_button = true;
+      return 0;
+    }
+    case 1: cn.home_button = false; return 0;  // Terminate
+    case 2:  // HandleReport
+      if (!cn.home_button) return kIOReturnNoDevice;
+      if (input.size() != 1 || scalars.size() != 1) return kIOReturnBadArgument;
+      return submit_button({scalars[0], (input[0] & 1) != 0});
+    case 4: return cn.home_button ? 0 : kIOReturnNoDevice;  // RegisterService
+    default: return kIOReturnUnsupported;
   }
 }
 
@@ -1317,6 +1398,10 @@ bool surface_props(const std::string& ser, iosurface::Props* p) {
 }
 
 }  // namespace
+
+void init_input() {
+  g_buttons = shm::make<ButtonReports>();
+}
 
 bool disk_node(const char* name, bool* raw, uint32_t* rdev) {
   *raw = name[0] == 'r';
@@ -1601,8 +1686,25 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       return true;
     }
     case 2863: {  // io_connect_map_memory_into_task(memory_type, task, address, size, flags)
-      if (kind != Kobj::kIoConnect || rq.kobj_data >= g_conns.size() ||
-          !conforms(g_nodes[g_conns[rq.kobj_data].node], "IOHIDEventService") || rd.u32() != 0) {
+      if (kind != Kobj::kIoConnect || rq.kobj_data >= g_conns.size() || rd.u32() != 0) {
+        out.ret = kIOReturnUnsupported;
+        return true;
+      }
+      Connection& cn = g_conns[rq.kobj_data];
+      if (cn.home_button) {
+        // An input-only user device never receives get/set-report requests.
+        if (!cn.report_queue) {
+          if (vm::map_anon(&cn.report_queue, kHidQueueBytes, 0, 1, PROT_READ | PROT_WRITE) != 0) {
+            out.ret = kIOReturnNoMemory;
+            return true;
+          }
+          *reinterpret_cast<uint32_t*>(cn.report_queue) = kHidQueueSize;
+        }
+        out.u64(cn.report_queue);
+        out.u64(kHidQueueBytes);
+        return true;
+      }
+      if (!conforms(g_nodes[cn.node], "IOHIDEventService")) {
         out.ret = kIOReturnUnsupported;
         return true;
       }
@@ -1634,6 +1736,13 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
     case 2828: case 2821: case 2816: case 2832: case 2890: case 2851:
       // set_properties, connect_set_properties,
       // service_close, wait_quiet(_with_options), acknowledge_notification
+      if (rq.id == 2816 && kind == Kobj::kIoConnect && rq.kobj_data < g_conns.size() &&
+          g_nodes[g_conns[rq.kobj_data].node].cls == "IOHIDResource") {
+        Connection& cn = g_conns[rq.kobj_data];
+        if (cn.report_queue) vm::deallocate(cn.report_queue, kHidQueueBytes);
+        cn.report_queue = 0;
+        cn.home_button = false;
+      }
       if (rq.id == 2816 && kind == Kobj::kIoConnect && rq.kobj_data < g_conns.size() &&
           conforms(g_nodes[g_conns[rq.kobj_data].node], gpu::kServiceClass))
         gpu::close(g_conns[rq.kobj_data].type);
@@ -1667,7 +1776,14 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (conforms(g_nodes[node], "IOHIDEventService")) {
         if (type != kHidEventServiceClientType) { out.ret = kIOReturnUnsupported; return true; }
         std::lock_guard<std::mutex> hold(g_hid_lock);
-        hid_service(node);
+        HidService* h = hid_service(node);
+        if (h->usage_page == kUsagePageConsumer && g_button_reader != getpid()) {
+          pthread_t reader;
+          if (create_host_thread(&reader, nullptr, deliver_buttons, nullptr) == 0) {
+            pthread_detach(reader);
+            g_button_reader = getpid();
+          }
+        }
         hostlink::set_input_sink(input_from_host);
         hostlink::start();
       }
@@ -1758,7 +1874,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (scalar_out > 16) scalar_out = 16;
       std::vector<uint8_t> obytes(inband_out);
       std::vector<uint64_t> oscal(scalar_out);
-      if (cls == "AppleAPFSContainer" && selector == 9 && inband.size() >= 4 && inband_out >= 2) {
+      if (cls == "IOHIDResource") {
+        out.ret = async ? kIOReturnUnsupported : button_method(g_conns[rq.kobj_data], selector, scalars, inband);
+        if (out.ret) return true;
+      } else if (cls == "AppleAPFSContainer" && selector == 9 && inband.size() >= 4 && inband_out >= 2) {
         // volume role (APFS_VOL_ROLE_*, u16) by 0-based volume index, in the volumes' order
         uint32_t idx;
         memcpy(&idx, inband.data(), 4);
