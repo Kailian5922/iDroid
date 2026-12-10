@@ -233,7 +233,7 @@ one per line, which replaces the host's `-v` for that boot.
 
   | What was changed | Pixels differing |
   | --- | --- |
-  | nothing (as it ships) | 73662 |
+  | original input attachment path | 73662 |
   | heap textures zeroed as they are made | 73790 |
   | `VK_EXT_rasterization_order_attachment_access` enabled (the device has it) | 73403 |
   | every unwritten input-attachment binding filled | 84351 |
@@ -254,12 +254,9 @@ one per line, which replaces the host's `-v` for that boot.
   Reading every `[[color(n)]]` through the copy form instead costs no frame rate that the
   measurements separate: flinging the Home Screen gave 57 and 79 frames a second with the
   path on and 68 and 43 with it off, four boots interleaved, while taking *every*
-  attachment read through the copy form gave 42 to 49 against 60 to 66. What is left is to
-  find why the read itself is wrong — both paths end in the same `OpImageRead` of the
-  input attachment, so the fault is likely in how the draws are ordered or in the
-  descriptor, not in the read — and to fix it in a form that can ship: the switches used
-  here are `M2V_DIAG_*` environment variables in a working copy, which metal2vulkan's
-  rules do not allow on a product path.
+  attachment read through the copy form gave 42 to 49 against 60 to 66. iDroid now uses the
+  copy for `[[color(n)]]` reads when a sampled copy is available on the subpass path. The
+  exact reason the in-place read returns garbage is still unknown.
 - Video: a YCbCr `444f` plane texture samples a wrong green on Adreno, and render targets
   of the `RGB84442P` plane format are refused.
 - In `gpu-host`: surface seeds and refills, dormant blocks and the copying form of the
