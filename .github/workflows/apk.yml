@@ -3,9 +3,11 @@
 # artifact. A tag v* also puts it on that tag's release: a release made here is the latest at
 # once (not a pre-release), which the app's check for new versions offers (UpdateCheck.java).
 #
-# Signing: the repository secret ANDROID_KEYSTORE (build/debug.keystore, base64) signs with the
-# project's key, so a build installs over the last one. Without it (pull requests from forks)
-# a key made for the run signs it; a tag will not be released that way.
+# Signing: set repository secrets ANDROID_KEYSTORE (keystore file, base64) and optionally
+# ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD (defaulting to
+# android / debug / store password) so every build shares one fixed signature and installs
+# over the last one. Without ANDROID_KEYSTORE a temporary key is made for the run; a tag
+# release refuses to publish without it.
 name: APK
 
 on:
@@ -82,7 +84,7 @@ jobs:
         run: |
           mkdir -p build
           if [ -n "$KEYSTORE" ]; then
-            echo "$KEYSTORE" | base64 --decode > build/debug.keystore
+            printf '%s' "$KEYSTORE" | tr -d ' \t\r\n' | base64 --decode > build/debug.keystore
           elif [[ "$GITHUB_REF" == refs/tags/* ]]; then
             echo "::error::a release needs the project's key (secret ANDROID_KEYSTORE)"; exit 1
           else
@@ -90,6 +92,10 @@ jobs:
           fi
 
       - name: APK
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           scripts/build-apk.sh | tee build/apk.log
           # Every part is in it: build-apk.sh only warns about a missing one.
