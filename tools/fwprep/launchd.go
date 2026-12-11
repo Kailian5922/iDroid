@@ -15,7 +15,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v10\n"
+const launchdPruneVersion = "p1-2-v10-photo\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -229,7 +229,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.symptomsd",
 	"com.apple.pfd",
 	"com.apple.mediaanalysisd",
-	"com.apple.photoanalysisd",
 
 	// Widgets / Spotlight / Accessibility / Background indexers.
 	"com.apple.searchd",
@@ -281,6 +280,9 @@ var launchdDisabledLabels = []string{
 //	com.apple.liveactivitiesd: Live Activities (ActivityKit). The Clock's timers and alarms
 //	are AlarmKit's, which alerts through a Live Activity: without it a timer that ends
 //	shows nothing, and an app's activity never shows on the Lock Screen.
+//	com.apple.photoanalysisd: picks the featured photos and memories the Photos widget
+//	(PhotosReliveWidget) shows; without it the widget never gets an entry and stays on its
+//	gray placeholder. Started on demand only, like the rest (no RunAtLoad/KeepAlive).
 var launchdReenabledLabels = []string{
 	"com.apple.videocodecd",
 	"com.apple.nanoregistryd",
@@ -293,6 +295,7 @@ var launchdReenabledLabels = []string{
 	"com.apple.sharingd",
 	"com.apple.donotdisturbd",
 	"com.apple.liveactivitiesd",
+	"com.apple.photoanalysisd",
 }
 
 // Poster (wallpaper) AppExtensions removed from launchd.plist's AppExtensions table. None:
