@@ -8,7 +8,6 @@ import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
-import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.text.TextUtils;
@@ -28,13 +27,12 @@ import java.io.InputStream;
 /**
  * The app's settings: what the launcher's shortcut opens (a long press on the app's icon,
  * res/xml/shortcuts.xml). Checking for a new version (UpdateCheck), reporting a problem on
- * GitHub with this device's facts filled in, about the app, and the licenses. A task of its
+ * GitHub, about the app, and the licenses. A task of its
  * own (AndroidManifest.xml), so that opening it leaves iOS's where it is.
  */
 public final class SettingsActivity extends Activity {
-    private enum Page { MAIN, GPU, ABOUT, LICENSES, TEXT }
+    private enum Page { MAIN, ABOUT, LICENSES, TEXT }
 
-    private static final int REQ_PICK_DRIVER = 2001;
     private static final int WHITE = 0xFFF5F5F7, GREY = 0xFF8E8E93, GREEN = 0xFF3DDC84, RED = 0xFFFF453A,
             CARD = 0xFF1C1C1E, LINE = 0xFF38383A;
     static final String SITE = "https://idroid.run";
@@ -45,13 +43,19 @@ public final class SettingsActivity extends Activity {
     private TextView back, title;
     private LinearLayout body;
     private ScrollView scroll;
-    private TextView updateDetail, logsDetail, gpuTestDetail, gpuImportDetail, gpuCacheDetail;
-    private boolean checking, collecting, probingGpu, importingDriver, gpuTestPassed, gpuImportError;
-    private String gpuTestStatus, gpuImportStatus;
+    private TextView updateDetail, logsDetail;
+    private boolean checking, collecting;
+
+    @Override
+    protected void onActivityResult(int request, int result, android.content.Intent data) {
+        super.onActivityResult(request, result, data);
+        InstallActivity.picked(this, request, result, data);
+    }
 
     @Override
     protected void onCreate(Bundle saved) {
         super.onCreate(saved);
+        WindowBrightness.apply(this);
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(Color.BLACK);
@@ -126,10 +130,9 @@ public final class SettingsActivity extends Activity {
 
     private void render() {
         body.removeAllViews();
-        updateDetail = logsDetail = gpuTestDetail = gpuImportDetail = gpuCacheDetail = null;
+        updateDetail = logsDetail = null;
         switch (page) {
             case MAIN: main(); break;
-            case GPU: gpu(); break;
             case ABOUT: about(); break;
             case LICENSES: licenses(); break;
             case TEXT: text(); break;
@@ -141,14 +144,46 @@ public final class SettingsActivity extends Activity {
     private void main() {
         title.setText(R.string.settings_title);
         LinearLayout g = group(null);
-        String gpuDetail = GpuDriver.modeLabel(this);
-        String active = GpuDriver.lastActive(this);
-        if (!active.isEmpty()) gpuDetail = gpuDetail + " · " + active;
-        row(g, getString(R.string.settings_gpu), gpuDetail, v -> go(Page.GPU));
-        g = group(null);
         updateDetail = row(g, getString(R.string.settings_update), getString(R.string.settings_version, version()), v -> checkUpdate());
         if (checking) updateDetail.setText(R.string.update_checking);
+        g = group(getString(R.string.settings_device));
+        for (Device d : Device.values()) {
+            boolean now = d == Device.current(this);
+            String detail = d.system + " " + d.version + (now ? " · " + getString(R.string.settings_device_current) : "");
+            row(g, d.name, detail, v -> { if (!now) switchTo(d); });
+        }
+        if (Device.current(this) == Device.PHONE) {
+            row(g, getString(R.string.ipa_pick), getString(R.string.ipa_pick_detail), v -> InstallActivity.pick(this));
+        }
+        if (Device.current(this) == Device.PHONE && MainActivity.hasPip(this)) {
+            android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
+            boolean on = prefs.getBoolean(MainActivity.PIP, false);
+            row(g, getString(R.string.settings_pip), getString(on ? R.string.settings_pip_on : R.string.settings_pip_off),
+                    v -> { prefs.edit().putBoolean(MainActivity.PIP, !on).apply(); render(); });
+        }
+        if (Device.current(this) == Device.WATCH) {
+            // On a wrist by default: a watch on its charger shows Nightstand mode when left alone.
+            boolean on = BatteryLink.watchOnCharger(this);
+            row(g, getString(R.string.settings_watch_charger),
+                    getString(on ? R.string.settings_watch_charger_on : R.string.settings_watch_charger_off),
+                    v -> { BatteryLink.setWatchOnCharger(this, !on); go(Page.MAIN); });
+        }
+        g = group(getString(R.string.panel_brightness));
+        android.widget.SeekBar brightness = new android.widget.SeekBar(this);
+        android.widget.Switch follow = WindowBrightness.controls(this, null, brightness);
+        follow.setTextColor(Color.WHITE);
+        follow.setPadding(dp(16), 0, dp(16), 0);
+        follow.setMinHeight(dp(48));
+        brightness.setMinimumHeight(dp(48));
+        g.addView(follow);
+        g.addView(brightness);
         g = group(null);
+        boolean overlay = PerformanceOverlay.enabled(this);
+        row(g, getString(R.string.settings_performance),
+                getString(overlay ? R.string.settings_performance_on : R.string.settings_performance_off), v -> {
+                    PerformanceOverlay.setEnabled(this, !overlay);
+                    render();
+                });
         row(g, getString(R.string.settings_feedback), getString(R.string.settings_feedback_detail), v -> feedback());
         logsDetail = row(g, getString(R.string.settings_logs), getString(R.string.settings_logs_detail), v -> shareLogs());
         if (collecting) logsDetail.setText(R.string.logs_collecting);
@@ -157,228 +192,33 @@ public final class SettingsActivity extends Activity {
         row(g, getString(R.string.settings_licenses), null, v -> go(Page.LICENSES));
     }
 
-    private void gpu() {
-        title.setText(R.string.settings_gpu);
-        paragraph(getString(R.string.gpu_settings_intro));
-        if (GpuDriver.isSnapdragon8Gen2()) {
-            TextView note = label(body, getString(R.string.gpu_status_sd8g2), 14, GREEN);
-            note.setPadding(dp(4), dp(10), dp(4), 0);
-        } else if (GpuDriver.isAdrenoDevice()) {
-            TextView note = label(body, getString(R.string.gpu_status_adreno), 14, GREEN);
-            note.setPadding(dp(4), dp(10), dp(4), 0);
+    /**
+     * Makes the app the other device: the one that runs is powered off, and the app opens
+     * again as the other, at the guide's firmware step if that one has none yet. Not while a
+     * firmware is downloaded or installed: that is the current device's.
+     */
+    private void switchTo(Device d) {
+        if (DownloadService.running()) {
+            android.widget.Toast.makeText(this, R.string.settings_device_busy, android.widget.Toast.LENGTH_LONG).show();
+            return;
         }
-        String active = GpuDriver.lastActive(this);
-        if (!active.isEmpty()) {
-            TextView st = label(body, getString(R.string.gpu_status_active, active), 13, GREY);
-            st.setPadding(dp(4), dp(6), dp(4), 0);
-        }
-
-        GpuDriver.Mode current = GpuDriver.mode(this);
-        LinearLayout g = group(getString(R.string.gpu_settings_section_mode));
-        choiceRow(g, getString(R.string.gpu_mode_auto), getString(R.string.gpu_mode_auto_detail),
-                current == GpuDriver.Mode.AUTO, v -> selectGpuMode(GpuDriver.Mode.AUTO));
-        if (GpuDriver.hasBundledTurnip(this)) {
-            choiceRow(g, getString(R.string.gpu_mode_turnip), GpuDriver.bundledTurnipName(this),
-                    current == GpuDriver.Mode.TURNIP_BUNDLED, v -> selectGpuMode(GpuDriver.Mode.TURNIP_BUNDLED));
-        }
-        GpuDriver.CustomInfo custom = GpuDriver.customInfo(this);
-        if (custom != null) {
-            choiceRow(g, getString(R.string.gpu_mode_custom), custom.summary(),
-                    current == GpuDriver.Mode.CUSTOM, v -> selectGpuMode(GpuDriver.Mode.CUSTOM));
-        }
-        choiceRow(g, getString(R.string.gpu_mode_system), getString(R.string.gpu_mode_system_detail),
-                current == GpuDriver.Mode.SYSTEM, v -> selectGpuMode(GpuDriver.Mode.SYSTEM));
-
-        g = group(getString(R.string.gpu_settings_section_actions));
-        if (GpuDriver.hasAdrenotools(this)) {
-            gpuImportDetail = row(g, getString(R.string.gpu_import_driver),
-                    importingDriver ? getString(R.string.gpu_importing)
-                            : (gpuImportStatus != null ? gpuImportStatus : getString(R.string.gpu_import_detail)),
-                    v -> pickDriverZip());
-            if (gpuImportError && gpuImportDetail != null) gpuImportDetail.setTextColor(RED);
-            else if (gpuImportStatus != null && !importingDriver && gpuImportDetail != null) gpuImportDetail.setTextColor(GREEN);
-            if (custom != null) {
-                row(g, getString(R.string.gpu_remove_custom), custom.summary(), v -> {
-                    GpuDriver.clearCustomDriver(this);
-                    gpuImportStatus = null;
-                    gpuImportError = false;
-                    render();
-                });
-            }
-        }
-        gpuTestDetail = row(g, getString(R.string.gpu_test_now),
-                probingGpu ? getString(R.string.gpu_test_running)
-                        : (gpuTestStatus != null ? gpuTestStatus : getString(R.string.gpu_test_detail)),
-                v -> testGpu());
-        if (gpuTestDetail != null && gpuTestStatus != null && !probingGpu) {
-            gpuTestDetail.setTextColor(gpuTestPassed ? GREEN : RED);
-        }
-        gpuCacheDetail = row(g, getString(R.string.gpu_clear_cache), getString(R.string.gpu_clear_cache_detail), v -> {
-            GpuDriver.clearShaderCache(this);
-            if (gpuCacheDetail != null) {
-                gpuCacheDetail.setText(R.string.gpu_cache_cleared);
-                gpuCacheDetail.setTextColor(GREEN);
-            }
-        });
-
-        if (GpuDriver.hasAdrenotools(this)) {
-            g = group(getString(R.string.gpu_settings_section_tweaks));
-            boolean oneUi = GpuDriver.isOneUiUbwcFixEnabled(this);
-            toggleRow(g, getString(R.string.gpu_oneui_ubwc), getString(R.string.gpu_oneui_ubwc_detail), oneUi, v -> {
-                GpuDriver.setOneUiUbwcFixEnabled(this, !GpuDriver.isOneUiUbwcFixEnabled(this));
-                render();
-            });
-            boolean turbo = GpuDriver.isTurboEnabled(this);
-            toggleRow(g, getString(R.string.gpu_turbo), getString(R.string.gpu_turbo_detail), turbo, v -> {
-                GpuDriver.setTurboEnabled(this, !GpuDriver.isTurboEnabled(this));
-                render();
-            });
-        }
-    }
-
-    private void selectGpuMode(GpuDriver.Mode m) {
-        GpuDriver.setMode(this, m);
-        gpuTestStatus = null;
-        render();
-    }
-
-    private void pickDriverZip() {
-        if (importingDriver) return;
-        android.content.Intent intent = new android.content.Intent(android.content.Intent.ACTION_OPEN_DOCUMENT);
-        intent.addCategory(android.content.Intent.CATEGORY_OPENABLE);
-        intent.setType("*/*");
-        intent.putExtra(android.content.Intent.EXTRA_MIME_TYPES,
-                new String[]{"application/zip", "application/x-zip-compressed", "application/octet-stream"});
-        try {
-            startActivityForResult(intent, REQ_PICK_DRIVER);
-        } catch (android.content.ActivityNotFoundException e) {
-            gpuImportStatus = getString(R.string.gpu_import_failed, "no file picker");
-            gpuImportError = true;
-            render();
-        }
-    }
-
-    @Override
-    @SuppressWarnings("deprecation")
-    protected void onActivityResult(int requestCode, int resultCode, android.content.Intent data) {
-        super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode != REQ_PICK_DRIVER || resultCode != RESULT_OK || data == null || data.getData() == null) return;
-        final Uri uri = data.getData();
-        importingDriver = true;
-        gpuImportError = false;
-        gpuImportStatus = null;
-        if (page == Page.GPU) render();
-        final android.content.Context app = getApplicationContext();
-        new Thread(() -> {
-            GpuDriver.CustomInfo info = null;
-            String err = null;
-            try {
-                info = GpuDriver.importZip(app, uri);
-            } catch (IOException | RuntimeException e) {
-                err = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
-            }
-            final GpuDriver.CustomInfo imported = info;
-            final String error = err;
-            runOnUiThread(() -> {
-                importingDriver = false;
-                if (isFinishing() || isDestroyed()) return;
-                if (imported != null) {
-                    gpuImportStatus = getString(R.string.gpu_import_ok, imported.summary());
-                    gpuImportError = false;
-                    gpuTestStatus = null;
-                } else {
-                    gpuImportStatus = getString(R.string.gpu_import_failed, error);
-                    gpuImportError = true;
-                }
-                if (page == Page.GPU) render();
-            });
-        }, "gpu-import").start();
-    }
-
-    private void testGpu() {
-        if (probingGpu) return;
-        probingGpu = true;
-        gpuTestStatus = null;
-        if (gpuTestDetail != null) {
-            gpuTestDetail.setText(R.string.gpu_test_running);
-            gpuTestDetail.setTextColor(GREY);
-        }
-        final android.content.Context app = getApplicationContext();
-        new Thread(() -> {
-            Gpu.Probe res = Gpu.probe(app);
-            String active = GpuDriver.lastActive(app);
-            String detail = GpuDriver.lastDetail(app);
-            runOnUiThread(() -> {
-                probingGpu = false;
-                if (isFinishing() || isDestroyed()) return;
-                gpuTestPassed = res == Gpu.Probe.YES;
-                if (gpuTestPassed) {
-                    gpuTestStatus = getString(R.string.gpu_test_ok, active.isEmpty() ? getString(R.string.gpu_ok) : active);
-                } else if (res == Gpu.Probe.NO_HOST) {
-                    gpuTestStatus = getString(R.string.gpu_no_host);
-                } else {
-                    gpuTestStatus = getString(R.string.gpu_test_refused,
-                            detail.isEmpty() ? "see files/gpu-probe.log" : detail);
-                }
-                if (page == Page.GPU) render();
-            });
-        }, "gpu-test").start();
-    }
-
-    private void choiceRow(LinearLayout group, String label, String detail, boolean selected, View.OnClickListener click) {
-        addDivider(group);
-        LinearLayout r = rowBase(click);
-        LinearLayout texts = new LinearLayout(this);
-        texts.setOrientation(LinearLayout.VERTICAL);
-        label(texts, label, 17, WHITE);
-        if (detail != null) label(texts, detail, 13, GREY);
-        r.addView(texts, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
-        TextView check = new TextView(this);
-        check.setText(selected ? "✓" : "");
-        check.setTextSize(20);
-        check.setTextColor(GREEN);
-        check.setTypeface(Typeface.DEFAULT_BOLD);
-        check.setPadding(dp(8), 0, dp(4), 0);
-        r.addView(check);
-        group.addView(r);
-    }
-
-    private void toggleRow(LinearLayout group, String label, String detail, boolean on, View.OnClickListener click) {
-        addDivider(group);
-        LinearLayout r = rowBase(click);
-        LinearLayout texts = new LinearLayout(this);
-        texts.setOrientation(LinearLayout.VERTICAL);
-        label(texts, label, 17, WHITE);
-        if (detail != null) label(texts, detail, 13, GREY);
-        r.addView(texts, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
-        TextView state = new TextView(this);
-        state.setText(on ? R.string.gpu_toggle_on : R.string.gpu_toggle_off);
-        state.setTextSize(14);
-        state.setTextColor(on ? GREEN : GREY);
-        state.setTypeface(Typeface.DEFAULT_BOLD);
-        state.setPadding(dp(8), 0, dp(4), 0);
-        r.addView(state);
-        group.addView(r);
-    }
-
-    private void addDivider(LinearLayout group) {
-        if (group.getChildCount() > 0) {
-            View line = new View(this);
-            line.setBackgroundColor(LINE);
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 1);
-            lp.leftMargin = dp(16);
-            group.addView(line, lp);
-        }
-    }
-
-    private LinearLayout rowBase(View.OnClickListener click) {
-        LinearLayout r = new LinearLayout(this);
-        r.setGravity(Gravity.CENTER_VERTICAL);
-        r.setPadding(dp(16), dp(12), dp(12), dp(12));
-        r.setMinimumHeight(dp(52));
-        r.setBackground(ripple());
-        r.setOnClickListener(click);
-        return r;
+        new android.app.AlertDialog.Builder(this)
+                .setTitle(getString(R.string.settings_device_switch, d.name))
+                .setMessage(getString(R.string.settings_device_switch_detail, Device.current(this).name))
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(android.R.string.ok, (dialog, which) -> {
+                    final android.content.Context app = getApplicationContext();
+                    new Thread(() -> {
+                        Kernel.switchTo(app, d);
+                        runOnUiThread(() -> {
+                            startActivity(new android.content.Intent(app, MainActivity.class)
+                                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
+                                            | android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK));
+                            finish();
+                        });
+                    }, "switch device").start();
+                })
+                .show();
     }
 
     private void about() {
@@ -419,12 +259,6 @@ public final class SettingsActivity extends Activity {
                 v -> UpdateCheck.open(this, "https://github.com/steelbrain/reims-vgpu"));
         row(g, "metal2vulkan", "GPL-2.0-or-later OR LGPL-3.0-or-later",
                 v -> UpdateCheck.open(this, "https://github.com/steelbrain/metal2vulkan"));
-        row(g, "libadrenotools", "BSD-2-Clause",
-                v -> UpdateCheck.open(this, "https://github.com/bylaws/libadrenotools"));
-        row(g, "liblinkernsbypass", "BSD-2-Clause",
-                v -> UpdateCheck.open(this, "https://github.com/bylaws/liblinkernsbypass"));
-        row(g, "Mesa Turnip (Freedreno)", "MIT",
-                v -> UpdateCheck.open(this, "https://mesa3d.org"));
         row(g, "go-apfs", "Apache-2.0", v -> UpdateCheck.open(this, "https://github.com/blacktop/go-apfs"));
         row(g, "lzfse-cgo (LZFSE)", "MIT, BSD-3-Clause", v -> UpdateCheck.open(this, "https://github.com/blacktop/lzfse-cgo"));
         row(g, "go-plist", "BSD", v -> UpdateCheck.open(this, "https://github.com/blacktop/go-plist"));
@@ -492,7 +326,6 @@ public final class SettingsActivity extends Activity {
         });
     }
 
-    /** A new issue on GitHub, its text started with this device's facts. */
     /** The logs in an archive (LogShare), made on a thread of its own, then the share sheet. */
     private void shareLogs() {
         if (collecting) return;
@@ -524,12 +357,16 @@ public final class SettingsActivity extends Activity {
         }, "logs").start();
     }
 
+    /**
+     * GitHub's chooser of what to open: the bug form (ISSUE_TEMPLATE/bug.yml), or Discussions
+     * for a question or an idea. Not issues/new with a text, which opens a blank issue past the
+     * form. The device's facts reach the report in the logs' device.txt.
+     */
     private void feedback() {
-        String issue = getString(R.string.feedback_template, version(), device(this));
-        UpdateCheck.open(this, SOURCE + "/issues/new?body=" + Uri.encode(issue));
+        UpdateCheck.open(this, SOURCE + "/issues/new/choose");
     }
 
-    /** This device and app, as a Markdown list: a new issue's text, the logs' device.txt. */
+    /** This device and app, as a Markdown list: the logs' device.txt. */
     static String device(android.content.Context c) {
         StringBuilder s = new StringBuilder();
         s.append("- iDroid: ").append(UpdateCheck.currentVersion(c)).append('\n');
@@ -547,10 +384,6 @@ public final class SettingsActivity extends Activity {
                 .append(cpu.emulated == null ? "" : ", in software: " + cpu.emulated).append('\n');
         s.append("- Setup: ").append(Setup.needed(c) ? "not done" : "done")
                 .append(", firmware ").append(Kernel.hasFirmware(c) ? "installed" : "not installed").append('\n');
-        String activeGpu = GpuDriver.lastActive(c);
-        s.append("- GPU driver: ").append(GpuDriver.mode(c).name());
-        if (!activeGpu.isEmpty()) s.append(" (").append(activeGpu).append(')');
-        s.append('\n');
         return s.toString();
     }
 
