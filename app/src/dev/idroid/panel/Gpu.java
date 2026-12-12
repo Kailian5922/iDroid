@@ -50,7 +50,7 @@ final class Gpu {
     static final String TURNIP = "libvulkan_freedreno.so";
     private static final String SHIM = "libidroid_vulkan.so";
     /** Beside the root: the driver the last host that took a device had, "turnip" or "system". */
-    private static final String DRIVER = "gpu-driver";
+    static final String DRIVER = "gpu-driver";
 
     /**
      * Starts the host and returns ikernel's options for a boot that draws with it; none

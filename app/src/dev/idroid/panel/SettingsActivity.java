@@ -178,6 +178,12 @@ public final class SettingsActivity extends Activity {
         g.addView(follow);
         g.addView(brightness);
         g = group(null);
+        boolean overlay = PerformanceOverlay.enabled(this);
+        row(g, getString(R.string.settings_performance),
+                getString(overlay ? R.string.settings_performance_on : R.string.settings_performance_off), v -> {
+                    PerformanceOverlay.setEnabled(this, !overlay);
+                    render();
+                });
         row(g, getString(R.string.settings_feedback), getString(R.string.settings_feedback_detail), v -> feedback());
         logsDetail = row(g, getString(R.string.settings_logs), getString(R.string.settings_logs_detail), v -> shareLogs());
         if (collecting) logsDetail.setText(R.string.logs_collecting);

@@ -34,6 +34,7 @@ public final class MainActivity extends Activity {
     private float sentVolume = -1;   // what the phone last told iOS
     private volatile long guestAt;   // when iOS's last came
     private PanelView panel;
+    private PerformanceOverlay performance;
     private HomeReady homeReady;
     private boolean watch;
     private Thread bootWatch;  // the boot's end, if this app process started it (watchBoot)
@@ -79,11 +80,19 @@ public final class MainActivity extends Activity {
         watch = Device.current(this) == Device.WATCH;
         // The watch's system has no daemon of ours to say its face is up (PanelView waits instead).
         if (!watch) homeReady = new HomeReady(this, panel);
-        if (watch) setContentView(withWatchCase(panel));
-        else {
-            setContentView(panel);
-            if (hasPip(this)) panel.onLayout(this::updatePip);
-        }
+        android.widget.FrameLayout root = new android.widget.FrameLayout(this);
+        android.view.View content = watch ? withWatchCase(panel) : panel;
+        root.addView(content, new android.widget.FrameLayout.LayoutParams(
+                android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+                android.widget.FrameLayout.LayoutParams.MATCH_PARENT));
+        performance = new PerformanceOverlay(this, panel);
+        android.widget.FrameLayout.LayoutParams overlayParams = new android.widget.FrameLayout.LayoutParams(
+                android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
+                android.widget.FrameLayout.LayoutParams.WRAP_CONTENT);
+        overlayParams.gravity = android.view.Gravity.TOP | android.view.Gravity.CENTER_HORIZONTAL;
+        root.addView(performance, overlayParams);
+        setContentView(root);
+        if (!watch && hasPip(this)) panel.onLayout(this::updatePip);
         if (Build.VERSION.SDK_INT >= 30) installImmersiveInsetsListener();
         applyImmersiveMode();
         if (Build.VERSION.SDK_INT >= 34) followBackGestures();
@@ -344,6 +353,7 @@ public final class MainActivity extends Activity {
         if (panel == null) return;
         // The panel and audio stay connected until onStop. Release capture while minimized.
         if (small) {
+            if (performance != null) performance.sync(true);
             panel.cancelTouches();
             if (camera != null) { camera.close(); camera = null; }
             getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -353,6 +363,7 @@ public final class MainActivity extends Activity {
                 openCameraLink();
                 applyImmersiveMode();
                 updatePip();
+                if (performance != null) performance.sync(false);
             }
         }
     }
@@ -365,11 +376,13 @@ public final class MainActivity extends Activity {
         updatePip();
         WindowBrightness.apply(this);
         applyImmersiveMode();
+        if (performance != null) performance.sync(isInPictureInPictureMode());
     }
 
     @Override
     protected void onPause() {
         resumed = false;
+        if (performance != null) performance.stop();
         View decor = getWindow().peekDecorView();
         if (decor != null) decor.removeCallbacks(reapplyImmersive);
         super.onPause();

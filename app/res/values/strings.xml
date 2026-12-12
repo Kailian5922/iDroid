@@ -150,6 +150,9 @@
     <string name="settings_watch_charger_on">On: it charges with this phone, and shows Nightstand mode when left alone</string>
     <string name="settings_watch_charger_off">Off: on the wrist, running on its battery</string>
     <string name="settings_device_busy">A firmware is being downloaded or installed. Pause it or let it finish first.</string>
+    <string name="settings_performance">Performance overlay</string>
+    <string name="settings_performance_on">On: delivered frame rate, screen refresh and guest target</string>
+    <string name="settings_performance_off">Off: show delivered frame rate, screen refresh and guest target</string>
     <string name="settings_feedback">Report a problem</string>
     <string name="settings_feedback_detail">On GitHub: a bug report, a question or an idea</string>
     <string name="settings_logs">Share logs</string>
