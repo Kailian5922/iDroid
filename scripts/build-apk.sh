@@ -51,26 +51,22 @@ if [ -f build/gpu/host/bin/gpu-host ] && [ -d build/gpu/bundle/reims-graphics.bu
   "$STRIP" -o "$O/lib/arm64-v8a/libreims_vgpu_compile.so" build/gpu/host/bin/reims-vgpu-compile
   mkdir -p "$O/assets/gpu"
   cp -R build/gpu/bundle/reims-graphics.bundle "$O/assets/gpu/"
-  GPU_LIBS="lib/arm64-v8a/libgpuhost.so lib/arm64-v8a/libreims_vgpu.so lib/arm64-v8a/libreims_vgpu_compile.so"
-  # libadrenotools + hooks for loading custom Vulkan drivers (e.g. Mesa Turnip on Snapdragon 8 Gen 2).
-  if [ -f build/gpu/adrenotools/lib/libadrenotools.so ]; then
-    for lib in libadrenotools.so libhook_impl.so libmain_hook.so libfile_redirect_hook.so libgsl_alloc_hook.so; do
-      "$STRIP" -o "$O/lib/arm64-v8a/$lib" "build/gpu/adrenotools/lib/$lib"
-      GPU_LIBS="$GPU_LIBS lib/arm64-v8a/$lib"
-    done
-  else
-    echo "build-apk.sh: no build/gpu/adrenotools: custom Adreno Vulkan drivers cannot be loaded"
+  # The watch's (build-gpu.sh bundle), where it is built.
+  if [ -d build/gpu/bundle-watch/reims-graphics.bundle ]; then
+    mkdir -p "$O/assets/gpu-watch"
+    cp -R build/gpu/bundle-watch/reims-graphics.bundle "$O/assets/gpu-watch/"
   fi
-  # Bundled Mesa Turnip driver (Vulkan 1.4, storageBuffer8BitAccess + shaderInt64 for Adreno 740).
-  if [ -f build/gpu/turnip/libvulkan_freedreno.so ]; then
-    cp build/gpu/turnip/libvulkan_freedreno.so "$O/lib/arm64-v8a/libvulkan_freedreno.so"
-    cp build/gpu/turnip/meta.json "$O/assets/gpu/turnip-meta.json"
-    GPU_LIBS="$GPU_LIBS lib/arm64-v8a/libvulkan_freedreno.so"
+  (cd "$O" && zip -q -r base.apk lib/arm64-v8a/libgpuhost.so lib/arm64-v8a/libreims_vgpu.so \
+    lib/arm64-v8a/libreims_vgpu_compile.so assets/gpu $([ -d assets/gpu-watch ] && echo assets/gpu-watch))
+  # Turnip and what loads it (scripts/build-gpu.sh driver), which the host takes where the
+  # device's own driver is below the floor (app/src/.../Gpu.java), with their licenses.
+  if [ -f build/gpu/driver/libvulkan_freedreno.so ]; then
+    cp build/gpu/driver/*.so "$O/lib/arm64-v8a/"
+    DRIVER_LIBS="$(cd build/gpu/driver && ls *.so | sed 's|^|lib/arm64-v8a/|')"
+    (cd "$O" && zip -q base.apk $DRIVER_LIBS)
   else
-    echo "build-apk.sh: no build/gpu/turnip: Snapdragon 8 Gen 2 will require importing a Turnip driver"
+    echo "build-apk.sh: no build/gpu/driver: no Turnip where the device's driver is below the floor"
   fi
-  # shellcheck disable=SC2086
-  (cd "$O" && zip -q -r base.apk $GPU_LIBS assets/gpu)
 else
   echo "build-apk.sh: no build/gpu: the app will draw on the CPU"
 fi
@@ -93,25 +89,23 @@ if command -v go >/dev/null; then
       if [ -n "$lic" ]; then cat "$lic"; else echo "(no license file: https://pkg.go.dev/$mod@$ver)"; fi
       echo
     done
-    if [ -f work/src/libadrenotools/LICENSE ]; then
-      echo "== libadrenotools (BSD-2-Clause)"
-      cat work/src/libadrenotools/LICENSE
-      echo
-    fi
-    if [ -f work/src/libadrenotools/lib/linkernsbypass/LICENSE ]; then
-      echo "== liblinkernsbypass (BSD-2-Clause)"
-      cat work/src/libadrenotools/lib/linkernsbypass/LICENSE
-      echo
-    fi
-    if [ -f build/gpu/turnip/meta.json ]; then
-      echo "== Mesa Turnip (Freedreno) Vulkan Driver (MIT)"
-      echo "Mesa 3D Graphics Library (https://mesa3d.org), distributed under the MIT license."
-      echo
-    fi
   } > "$O/assets/NOTICES.txt"
   (cd "$O" && zip -q base.apk assets/NOTICES.txt)
 else
   echo "build-apk.sh: no Go: the app cannot prepare a downloaded firmware"
+fi
+# The licenses of Turnip and libadrenotools, where the package carries them (above).
+if [ -f "$O/lib/arm64-v8a/libvulkan_freedreno.so" ]; then
+  mkdir -p "$O/assets"
+  cat build/gpu/driver/LICENSES.txt >> "$O/assets/NOTICES.txt"
+  (cd "$O" && zip -q base.apk assets/NOTICES.txt)
+fi
+if [ -f build/camera/ISP.mediacapture ]; then
+  mkdir -p "$O/assets/camera"
+  cp build/camera/ISP.mediacapture "$O/assets/camera/"
+  (cd "$O" && zip -q base.apk assets/camera/ISP.mediacapture)
+else
+  echo "build-apk.sh: no build/camera/ISP.mediacapture: guest camera unavailable"
 fi
 # The speaker's driver (scripts/build-audio.sh), which the app puts into the root at every boot
 # (app/src/.../GuestFiles.java).
@@ -137,27 +131,9 @@ mkdir -p "$O/assets" && cp LICENSE "$O/assets/LICENSE"
 (cd "$O" && zip -q base.apk assets/LICENSE)
 "$BT/zipalign" -f 4 "$O/base.apk" "$O/aligned.apk"
 # One signing key for every build, so a new build installs over the last one.
-# Set ANDROID_KEYSTORE_PATH / ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS / ANDROID_KEY_PASSWORD
-# (or CI secrets in .github/workflows/apk.yml) to sign with a fixed keystore.
-KS="${ANDROID_KEYSTORE_PATH:-build/debug.keystore}"
-KS_PASS="${ANDROID_KEYSTORE_PASSWORD:-android}"
-if [ ! -f "$KS" ]; then
-  mkdir -p "$(dirname "$KS")"
-  keytool -genkeypair -keystore "$KS" -storepass "$KS_PASS" -keypass "$KS_PASS" \
-    -alias "${ANDROID_KEY_ALIAS:-debug}" -keyalg RSA -keysize 2048 -validity 10000 \
-    -dname "CN=iDroid debug" >/dev/null 2>&1
-fi
-export KS_PASS
-set -- --ks "$KS" --ks-pass env:KS_PASS
-if [ -n "${ANDROID_KEY_ALIAS:-}" ]; then
-  set -- "$@" --ks-key-alias "$ANDROID_KEY_ALIAS"
-fi
-if [ -n "${ANDROID_KEY_PASSWORD:-}" ]; then
-  KEY_PASS="$ANDROID_KEY_PASSWORD"
-  export KEY_PASS
-  set -- "$@" --key-pass env:KEY_PASS
-fi
-"$BT/apksigner" sign "$@" --out "$O/idroid.apk" "$O/aligned.apk"
-"$BT/apksigner" verify --print-certs "$O/idroid.apk" | grep -E 'Signer #1 certificate (DN|SHA-256)' || true
+KS=build/debug.keystore
+[ -f "$KS" ] || keytool -genkeypair -keystore "$KS" -storepass android -keypass android -alias debug -keyalg RSA \
+  -keysize 2048 -validity 10000 -dname "CN=iDroid debug" >/dev/null 2>&1
+"$BT/apksigner" sign --ks "$KS" --ks-pass pass:android --key-pass pass:android --out "$O/idroid.apk" "$O/aligned.apk"
 ls -l "$O/idroid.apk"
 echo "build-apk.sh: version $VERSION_NAME ($VERSION_CODE)"
